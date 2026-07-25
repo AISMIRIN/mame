@@ -314,6 +314,26 @@ void aiprismaho_state::machine_start()
 	// the NAND read path so any other latent bit errors are handled too.
 	if (m_nand_data.size() > 0x19e848c && m_nand_data[0x19e848c] == 0x23)
 		m_nand_data[0x19e848c] = 0x21;
+
+	// save-state registration for the board-level state
+	save_item(NAME(m_i2c_scl));
+	save_item(NAME(m_i2c_sda));
+	save_item(NAME(m_i2c_mode));
+	save_item(NAME(m_i2c_bit));
+	save_item(NAME(m_i2c_shift));
+	save_item(NAME(m_i2c_byteidx));
+	save_item(NAME(m_i2c_reg));
+	save_item(NAME(m_i2c_addressed));
+	save_item(NAME(m_i2c_pending_tx));
+	save_item(NAME(m_i2c_skip_clock));
+	save_item(NAME(m_i2c_tx_first));
+	save_item(NAME(m_i2c_sda_out));
+	save_item(NAME(m_i2c_txbuf));
+	save_item(NAME(m_i2c_txlen));
+	save_item(NAME(m_i2c_txpos));
+	save_item(NAME(m_touch_down));
+	save_item(NAME(m_touch_x));
+	save_item(NAME(m_touch_y));
 }
 
 static INPUT_PORTS_START( aiprismaho )

@@ -9,8 +9,6 @@
 
 #include "screen.h"
 
-#include <deque>
-
 /*****************************************************************************
 
     GeneralPlus GPL32611B SoC (ARM7TDMI core, max 96MHz per datasheet).
@@ -63,6 +61,8 @@ protected:
 
 	// Push one byte into the UART RX fifo and raise the RX event.
 	void uart_rx_push(uint8_t b);
+
+	void postload_clear_txline();
 
 	void post_event(uint32_t id);
 
@@ -225,9 +225,14 @@ private:
 	// buffer. TX is decoded to the log one line at a time.
 	uint32_t uart_r(offs_t offset, uint32_t mem_mask);
 	void uart_w(offs_t offset, uint32_t data, uint32_t mem_mask);
+	// TX line assembly is log-cosmetic only; it is cleared on state load
+	// instead of being serialized.
 	std::string m_uart_txline;
 	uint32_t m_uart_txline_lastlen = 0;
-	std::deque<uint8_t> m_uart_rx;
+	// RX fifo as a fixed ring so it can be part of the save state.
+	uint8_t m_uart_rx[64] = { };
+	uint32_t m_uart_rx_head = 0;
+	uint32_t m_uart_rx_count = 0;
 
 	// NAND controller register block at 0xd0900000..0xd09001ff.
 	// 0x144 = command, 0x148/0x14c = address, 0x150 = data port (byte at a time),

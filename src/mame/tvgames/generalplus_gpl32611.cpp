@@ -63,7 +63,13 @@ void generalplus_gpl32611_soc_state::post_event(uint32_t id)
 
 void generalplus_gpl32611_soc_state::uart_rx_push(uint8_t b)
 {
-	m_uart_rx.push_back(b);
+	if (m_uart_rx_count < std::size(m_uart_rx))
+	{
+		m_uart_rx[(m_uart_rx_head + m_uart_rx_count) % std::size(m_uart_rx)] = b;
+		m_uart_rx_count++;
+	}
+	else
+		logerror("uart_rx_push: fifo overflow, dropping %02x\n", b);
 	post_event(14);
 }
 
@@ -1115,15 +1121,16 @@ uint32_t generalplus_gpl32611_soc_state::uart_r(offs_t offset, uint32_t mem_mask
 	switch (offset * 4)
 	{
 	case 0x000: // RX data: pop one byte from the input fifo.
-		if (!m_uart_rx.empty())
+		if (m_uart_rx_count)
 		{
-			uint8_t b = m_uart_rx.front();
-			m_uart_rx.pop_front();
+			uint8_t b = m_uart_rx[m_uart_rx_head];
+			m_uart_rx_head = (m_uart_rx_head + 1) % std::size(m_uart_rx);
+			m_uart_rx_count--;
 			return b;
 		}
 		return 0;
 	case 0x010: // status: bit15 = RX pending, bit4 = RX fifo empty.
-		return m_uart_rx.empty() ? 0x00000010 : 0x00008000;
+		return m_uart_rx_count ? 0x00008000 : 0x00000010;
 	default:
 		return 0;
 	}
@@ -1428,6 +1435,58 @@ void generalplus_gpl32611_soc_state::machine_start()
 	// 1kHz tick for the c0040000 OS millisecond timer
 	m_c0040_timer = timer_alloc(FUNC(generalplus_gpl32611_soc_state::c0040_tick), this);
 	m_c0040_timer->adjust(attotime::from_hz(1000), 0, attotime::from_hz(1000));
+
+	// save-state registration for every piece of emulation state (allocated
+	// timers are managed by the scheduler; m_strippedrom and the bootstrap
+	// parameters are rebuilt deterministically at driver init and need none)
+	save_item(NAME(m_d0800regs));
+	save_item(NAME(m_ff_regs));
+	save_item(NAME(m_ff_pending));
+	save_item(NAME(m_d0100regs));
+	save_item(NAME(m_d0100_fifo));
+	save_item(NAME(m_d0100_fifo_head));
+	save_item(NAME(m_d0100_fifo_count));
+	save_item(NAME(m_d0300regs));
+	save_item(NAME(m_d0300_irqstat));
+	save_item(NAME(m_c0020regs));
+	save_item(NAME(m_c0000regs));
+	save_item(NAME(m_c0090regs));
+	save_item(NAME(m_rtc_regs));
+	save_item(NAME(m_rtc_base));
+	save_item(NAME(m_rtc_day));
+	save_item(NAME(m_c0040regs));
+	save_item(NAME(m_c0040sts));
+	save_item(NAME(m_sdcregs));
+	save_item(NAME(m_c0030regs));
+	save_item(NAME(m_c0030_pending));
+	save_item(NAME(m_d0500regs));
+	save_item(NAME(m_ppu_palette));
+	save_item(NAME(m_ppu_sprram));
+	save_item(NAME(m_ppu_sprext));
+	save_item(NAME(m_ppu_cmap));
+	save_item(NAME(m_c00c0regs));
+	save_item(NAME(m_adc_armed));
+	save_item(NAME(m_uart_txline_lastlen));
+	save_item(NAME(m_uart_rx));
+	save_item(NAME(m_uart_rx_head));
+	save_item(NAME(m_uart_rx_count));
+	save_item(NAME(m_nandregs));
+	save_item(NAME(m_nand_cmd));
+	save_item(NAME(m_nand_readbuf));
+	save_item(NAME(m_nand_readpos));
+	save_item(NAME(m_nand_bufrow));
+	save_item(NAME(m_nand_bufptr));
+	save_item(NAME(m_nand_data));
+
+	// the UART TX line-assembly string is log-cosmetic; drop it on load
+	// instead of serializing a std::string
+	machine().save().register_postload(save_prepost_delegate(FUNC(generalplus_gpl32611_soc_state::postload_clear_txline), this));
+}
+
+void generalplus_gpl32611_soc_state::postload_clear_txline()
+{
+	m_uart_txline.clear();
+	m_uart_txline_lastlen = 0;
 }
 
 void generalplus_gpl32611_soc_state::machine_reset()
@@ -1442,7 +1501,8 @@ void generalplus_gpl32611_soc_state::machine_reset()
 	m_d0300_irqstat = 0;
 	m_uart_txline.clear();
 	m_uart_txline_lastlen = 0;
-	m_uart_rx.clear();
+	m_uart_rx_head = 0;
+	m_uart_rx_count = 0;
 	update_irq();
 }
 
