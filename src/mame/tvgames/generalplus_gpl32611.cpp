@@ -1131,6 +1131,16 @@ uint32_t generalplus_gpl32611_soc_state::uart_r(offs_t offset, uint32_t mem_mask
 
 void generalplus_gpl32611_soc_state::uart_w(offs_t offset, uint32_t data, uint32_t mem_mask)
 {
+	// +0xf0 is not real hardware: it is a debug backdoor for the Lua harness.
+	// A byte written here is queued as received UART data (with the RX event),
+	// so scripted shell input does not need a rebuild. The firmware never
+	// touches this offset.
+	if ((offset * 4) == 0x0f0)
+	{
+		uart_rx_push(data & 0xff);
+		return;
+	}
+
 	if ((offset * 4) == 0x000) // TX data: accumulate a line and echo it to the log.
 	{
 		char c = data & 0xff;

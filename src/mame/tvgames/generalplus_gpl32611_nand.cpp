@@ -32,7 +32,11 @@ class aiprismaho_state : public generalplus_gpl32611_soc_state
 {
 public:
 	aiprismaho_state(const machine_config &mconfig, device_type type, const char *tag) :
-		generalplus_gpl32611_soc_state(mconfig, type, tag)
+		generalplus_gpl32611_soc_state(mconfig, type, tag),
+		m_io_touch_x(*this, "TOUCH_X"),
+		m_io_touch_y(*this, "TOUCH_Y"),
+		m_io_pen(*this, "PEN"),
+		m_io_home(*this, "HOME")
 	{ }
 
 	void aiprismaho(machine_config &config);
@@ -41,7 +45,6 @@ public:
 
 protected:
 	virtual void machine_start() override ATTR_COLD;
-	virtual void machine_reset() override ATTR_COLD;
 
 	virtual uint32_t board_gpio_in(uint32_t reg, uint32_t data) override;
 	virtual void board_gpio_out(uint32_t reg, uint32_t data) override;
@@ -49,6 +52,14 @@ protected:
 	virtual void board_vblank() override;
 
 private:
+	// Live input: touch position + pen as absolute pointer ports, home/back
+	// button as a digital port. Sampled once per frame in board_vblank so
+	// scripted (Lua set_value) and interactive input take the same path.
+	required_ioport m_io_touch_x;
+	required_ioport m_io_touch_y;
+	required_ioport m_io_pen;
+	required_ioport m_io_home;
+
 	// Capacitive touch panel: a bit-banged I2C slave (device 0x2e) on the GPIO
 	// data register 0xc0000028 (SDA = bit 0x40, SCL = bit 0x20; SDA input is
 	// read back from 0xc0000020 bit 0x40). The firmware writes a 4-byte register
@@ -74,16 +85,10 @@ private:
 	uint8_t m_i2c_txbuf[32] = { };
 	int m_i2c_txlen = 0, m_i2c_txpos = 0;
 
-	// Touch injection: scripted (frame, x, y, down) schedule applied at vblank.
+	// Current pointer state fed to the touch packet builder, sampled from the
+	// ioports once per frame in board_vblank().
 	bool m_touch_down = false;
 	uint16_t m_touch_x = 0, m_touch_y = 0;
-	uint32_t m_touch_frame = 0;
-
-	// scripted input typed into the debug shell once boot has settled
-	// (fed one byte per frame).
-	std::string m_uart_inject = "all help\r";
-	uint32_t m_uart_inject_pos = 0;
-	uint32_t m_uart_inject_delay = 240; // frames to wait before typing
 };
 
 
@@ -228,11 +233,15 @@ uint32_t aiprismaho_state::board_gpio_in(uint32_t reg, uint32_t data)
 	// active high. The app's pin setup writes leave the bit set in the RAM-backed
 	// register, which reads back as "card inserted" and traps the app in an SD
 	// mount retry loop. Force it clear: no card present. Pin 0x6e (bit 0x4000)
-	// on the same register is the home/back button (active high); driving it
-	// from the touch injection made every tap double as a button click, which
-	// made sub-apps (G02A etc.) exit back to the home menu. Keep it released.
+	// on the same register is the home/back button (active high); it is wired
+	// to the HOME port (it must never follow the touch input - doing so made
+	// every tap double as a button click, exiting sub-apps back to the menu).
 	if (reg == 0xc0)
+	{
 		data &= ~0x4040;
+		if (m_io_home->read() & 1)
+			data |= 0x4000;
+	}
 	// GPIO data input at +0x20: SDA input (bit 0x40) is driven by the touch I2C
 	// slave; the firmware bit-bangs the bus and samples the level here.
 	if (reg == 0x20)
@@ -262,41 +271,20 @@ uint16_t aiprismaho_state::board_adc_sample(int ch)
 
 void aiprismaho_state::board_vblank()
 {
-	// Scripted touch injection hook. The bit-banged I2C slave lets the
-	// firmware's panel driver see a pen-down and read a 28-byte coordinate
-	// packet (device 0x2e, register 0x2c); the parser at 0x6f9c4 stores
-	// accepted points at 0x283118 and the gesture layer acts on them.
-	m_touch_frame++;
-	// Scripted tap sequence. The panel is polled ~17 times/s and a release
-	// only counts as a tap while the hold counter is <= 12 polls, so keep
-	// each press under ~0.7s (30 frames works, hold counter ~9).
-	// Date screen (A01A, up at ~30s emu): tap OK at (240,735) twice, then
-	// on the home menu (B01A, up at ~41s) tap the dock's "Puri-usa no oheya"
-	// tile (240,731) to open the G05A room.
-	static const struct { uint32_t start, len; uint16_t x, y; } taps[] = {
-		{ 1800, 30, 240, 735 }, // A01A date screen: OK
-		{ 2100, 30, 240, 735 }, // A01A: OK again (first may precede the screen)
-		{ 3000, 30, 240, 731 }, // B01A home dock -> G05A room
-	};
-	m_touch_down = false;
-	for (const auto &t : taps)
-		if (m_touch_frame >= t.start && m_touch_frame < t.start + t.len)
-		{
-			m_touch_down = true;
-			m_touch_x = t.x;
-			m_touch_y = t.y;
-		}
-
-	// Once boot has settled, type a scripted command into the debug shell one
-	// byte per frame; event 14 makes the dispatcher drain it into the shell's
-	// ring buffer.
-	if (m_uart_inject_delay)
+	// Pointer input via the ioports, sampled once per frame. The bit-banged
+	// I2C slave lets the firmware's panel driver see the pen-down and read a
+	// 28-byte coordinate packet (device 0x2e, register 0x2c); the parser at
+	// 0x6f9c4 stores accepted points at 0x283118 and the gesture layer acts
+	// on them. The panel is polled ~17 times/s and a release only counts as
+	// a tap while the hold counter is <= 12 polls, so keep each press under
+	// ~0.7s (30 frames works). Scripted input drives the same ports from the
+	// Lua harness (tools/harness/aipri.lua), which keeps replay deterministic;
+	// interactive mouse/touch input takes the identical path.
+	m_touch_down = (m_io_pen->read() & 1) != 0;
+	if (m_touch_down)
 	{
-		m_uart_inject_delay--;
-	}
-	else if (m_uart_inject_pos < m_uart_inject.size())
-	{
-		uart_rx_push(m_uart_inject[m_uart_inject_pos++]);
+		m_touch_x = uint16_t(m_io_touch_x->read());
+		m_touch_y = uint16_t(m_io_touch_y->read());
 	}
 }
 
@@ -328,15 +316,18 @@ void aiprismaho_state::machine_start()
 		m_nand_data[0x19e848c] = 0x21;
 }
 
-void aiprismaho_state::machine_reset()
-{
-	generalplus_gpl32611_soc_state::machine_reset();
-
-	m_uart_inject_pos = 0;
-	m_uart_inject_delay = 240;
-}
-
 static INPUT_PORTS_START( aiprismaho )
+	PORT_START("TOUCH_X")
+	PORT_BIT( 0x1ff, 240, IPT_LIGHTGUN_X ) PORT_CROSSHAIR(X, 1.0, 0.0, 0) PORT_MINMAX(0, 479) PORT_SENSITIVITY(45) PORT_KEYDELTA(15)
+
+	PORT_START("TOUCH_Y")
+	PORT_BIT( 0x3ff, 400, IPT_LIGHTGUN_Y ) PORT_CROSSHAIR(Y, 1.0, 0.0, 0) PORT_MINMAX(0, 799) PORT_SENSITIVITY(45) PORT_KEYDELTA(15)
+
+	PORT_START("PEN")
+	PORT_BIT( 0x01, IP_ACTIVE_HIGH, IPT_BUTTON1 ) PORT_NAME("Pen / Touch")
+
+	PORT_START("HOME")
+	PORT_BIT( 0x01, IP_ACTIVE_HIGH, IPT_BUTTON2 ) PORT_NAME("Home/Back")
 INPUT_PORTS_END
 
 void aiprismaho_state::aiprismaho(machine_config &config)
