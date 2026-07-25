@@ -341,7 +341,11 @@ INPUT_PORTS_END
 
 void aiprismaho_state::aiprismaho(machine_config &config)
 {
-	ARM9(config, m_maincpu, 240'000'000); // GPL32611B is ARM7TDMI (max 96MHz); core/clock switch tracked separately
+	// GPL32611B carries an ARM7TDMI (ARMv4T); MAME's ARM7 device is the
+	// matching core. The datasheet caps the CPU clock at 96MHz, but timing in
+	// this driver is event-driven and was baselined at 240MHz; the clock is
+	// kept until the frame-anchored input scripting can be re-anchored.
+	ARM7(config, m_maincpu, 240'000'000);
 	m_maincpu->set_addrmap(AS_PROGRAM, &aiprismaho_state::arm_map);
 
 	SCREEN(config, m_screen, SCREEN_TYPE_RASTER);
