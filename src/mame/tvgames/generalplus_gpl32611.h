@@ -1,0 +1,252 @@
+// license:BSD-3-Clause
+// copyright-holders:David Haywood, AISMIRIN
+#ifndef MAME_TVGAMES_GENERALPLUS_GPL32611_H
+#define MAME_TVGAMES_GENERALPLUS_GPL32611_H
+
+#pragma once
+
+#include "cpu/arm7/arm7.h"
+
+#include "screen.h"
+
+#include <deque>
+
+/*****************************************************************************
+
+    GeneralPlus GPL32611B SoC (ARM7TDMI core, max 96MHz per datasheet).
+
+    Peripheral behaviour in this class was reverse engineered dynamically by
+    running the "Himitsu no Aipri Smartphone R" firmware and cross-checking
+    against the GPL32900A programming guide, whose peripheral register
+    layouts largely match. Register-level references below cite that guide.
+
+    This is the SoC layer only: on-chip peripherals, the PPU, the NAND and
+    ECC controllers, the event/interrupt fabric and the framebuffer scan-out.
+    Board-level wiring (GPIO pin assignments, external I2C devices such as a
+    touch panel, ADC channel sources, panel geometry) is supplied by a
+    board subclass through the board_*() hooks.
+
+*****************************************************************************/
+
+class generalplus_gpl32611_soc_state : public driver_device
+{
+public:
+	generalplus_gpl32611_soc_state(const machine_config &mconfig, device_type type, const char *tag) :
+		driver_device(mconfig, type, tag),
+		m_maincpu(*this, "maincpu"),
+		m_screen(*this, "screen")
+	{ }
+
+protected:
+	virtual void machine_start() override ATTR_COLD;
+	virtual void machine_reset() override ATTR_COLD;
+
+	void arm_map(address_map &map) ATTR_COLD;
+
+	required_device<cpu_device> m_maincpu;
+	required_device<screen_device> m_screen;
+
+	uint32_t screen_update(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect);
+	void screen_vblank(int state);
+
+	// ---- board hooks -------------------------------------------------------
+	// GPIO reads pass through here so the board can wire inputs (buttons,
+	// I2C SDA readback, card-detect overrides) onto the RAM-backed registers.
+	virtual uint32_t board_gpio_in(uint32_t reg, uint32_t data) { return data; }
+	// GPIO writes are forwarded here after being stored (bit-banged buses).
+	virtual void board_gpio_out(uint32_t reg, uint32_t data) { }
+	// ADC conversion result per channel (left-justified 16-bit).
+	virtual uint16_t board_adc_sample(int ch) { return 0x0800; }
+	// Called once per vblank after the SoC's own per-frame work, for
+	// board-level input scheduling.
+	virtual void board_vblank() { }
+
+	// Push one byte into the UART RX fifo and raise the RX event.
+	void uart_rx_push(uint8_t b);
+
+	void post_event(uint32_t id);
+
+	// NAND region helpers shared by the per-machine init functions.
+	void nand_init(int blocksize, int blocksize_stripped);
+	void bootstrap();
+
+	// page/block size used by bootstrap() when copying NAND blocks into RAM;
+	// set by nand_init() so the copy stride matches the dump layout.
+	int m_bootstrap_blocksize = 0x840;
+	// source byte range (in the "nand" region) that bootstrap() copies to RAM 0.
+	uint32_t m_bootstrap_srcstart = 0xa0000;
+	uint32_t m_bootstrap_srcend   = 0x1f0000;
+
+	// physical page stride of the "nand" region (main + spare)
+	uint32_t m_nand_pagesize = 0x880;
+	// RAM-backed copy of the NAND so the FTL's program/erase work; boards may
+	// patch known dump defects here until spare-area ECC is implemented.
+	std::vector<uint8_t> m_nand_data;
+
+private:
+	void copy_block(int i, int blocksize, int blocksize_stripped, uint8_t* nandrom, int dest);
+
+	std::vector<uint8_t> m_strippedrom;
+
+	uint32_t unk_d000003c_r(offs_t offset, uint32_t mem_mask);
+
+	// NAND ECC/BCH engine at 0xd0800000: D080000C/D0800018 bit0 = done. The
+	// parity itself is not emulated yet; reads report "done" immediately.
+	uint32_t d0800_r(offs_t offset, uint32_t mem_mask);
+	void d0800_w(offs_t offset, uint32_t data, uint32_t mem_mask);
+	uint32_t m_d0800regs[0x40] = { };
+	int m_d0800log = 0;
+
+	// interrupt controller stub at 0xff000000 (analysis WIP). A 60Hz vblank sets a pending bit;
+	// while pending, the ARM IRQ line is asserted. The handler's ack write clears it.
+	uint32_t ff_r(offs_t offset, uint32_t mem_mask);
+	void ff_w(offs_t offset, uint32_t data, uint32_t mem_mask);
+	void update_irq();
+	uint32_t m_ff_regs[0x40] = { };
+	uint32_t m_ff_pending = 0;
+	int m_fflog = 0;
+
+	// event/interrupt controller at 0xd0100000. The IRQ-mode dispatcher
+	// (0x1294f4 -> 0x32260) reads +0x38 bit0 (1 = nothing pending) and drains event ids
+	// (1..0x20) from +0x28, calling the handlers registered at RAM 0x1ef980.
+	uint32_t d0100_r(offs_t offset, uint32_t mem_mask);
+	void d0100_w(offs_t offset, uint32_t data, uint32_t mem_mask);
+	uint32_t m_d0100regs[0x40] = { };
+	int m_d0100log = 0;
+	// pending event id fifo; the ARM IRQ line is held asserted while it is non-empty.
+	uint32_t m_d0100_fifo[16] = { };
+	uint32_t m_d0100_fifo_head = 0;
+	uint32_t m_d0100_fifo_count = 0;
+
+	// display controller at 0xd0300000: 4-channel system DMA + vblank/done
+	// interrupt status at +0x1fc (write-1-to-clear), consumed by the event-24
+	// handler at 0x2f844.
+	uint32_t d0300_r(offs_t offset, uint32_t mem_mask);
+	void d0300_w(offs_t offset, uint32_t data, uint32_t mem_mask);
+	void dma_transfer(int ch);
+	uint32_t m_d0300regs[0x80] = { };
+	uint32_t m_d0300_irqstat = 0;
+
+	// RTOS-tick timer block at 0xc0020000: +0x70 free-running counter used by
+	// the software delay loop at 0x3cc28.
+	uint32_t c0020_r(offs_t offset, uint32_t mem_mask);
+	void c0020_w(offs_t offset, uint32_t data, uint32_t mem_mask);
+	uint32_t m_c0020regs[0x40] = { };
+
+	// GPIO / system-config block at 0xc0000000: RAM-backed registers with the
+	// board hooks applied on top (see board_gpio_in/board_gpio_out).
+	uint32_t c0000_r(offs_t offset, uint32_t mem_mask);
+	void c0000_w(offs_t offset, uint32_t data, uint32_t mem_mask);
+	uint32_t m_c0000regs[0x40] = { };
+	int m_c0000log = 0;
+
+	// SD host / RTC window at 0xc0090000. RTC register file behind it:
+	// index in +0x08 (idx<<3, bit0 = write), data via +0x0c (write) / +0x10
+	// (read). idx 0-2 = sec/min/hour, 3-4 = 12-bit day counter, 8 = control.
+	uint32_t c0090_r(offs_t offset, uint32_t mem_mask);
+	void c0090_w(offs_t offset, uint32_t data, uint32_t mem_mask);
+	uint32_t m_c0090regs[0x40] = { };
+	int m_c0090log = 0;
+	uint8_t m_rtc_regs[32] = { };
+	int64_t m_rtc_base = 10 * 3600 + 30 * 60; // clock seconds at power-on
+	uint32_t m_rtc_day = 200;
+	uint32_t rtc_read_reg(uint32_t idx);
+	void rtc_write_reg(uint32_t idx, uint32_t v);
+
+	// System tick timer block at 0xc0040000: +0x50 = control (bit 8 enable,
+	// bit 15 software resync latch - reads back clear), +0x54 = IRQ status
+	// (write-1-to-clear), +0x58 = IRQ enable. Status bit 0x100 is the OS
+	// millisecond tick (event 1, callback 0x36a30 -> ms counter 0x28ad04).
+	uint32_t c0040_r(offs_t offset, uint32_t mem_mask);
+	void c0040_w(offs_t offset, uint32_t data, uint32_t mem_mask);
+	TIMER_CALLBACK_MEMBER(c0040_tick);
+	uint32_t m_c0040regs[0x40] = { };
+	uint32_t m_c0040sts = 0;
+	emu_timer *m_c0040_timer = nullptr;
+	int m_c0040log = 0;
+
+	// SD card controllers (SDC0 at 0xc00a0000, SDC1 at 0xc00b0000), register
+	// layout matches GPL32900A P_SDCX_*. No card is present, so STATUS reads
+	// as command-complete + response timeout with CARDPRE (bit 12) clear.
+	template <int Ch> uint32_t sdc_r(offs_t offset, uint32_t mem_mask);
+	template <int Ch> void sdc_w(offs_t offset, uint32_t data, uint32_t mem_mask);
+	uint32_t m_sdcregs[2][0x10] = { };
+	int m_sdclog = 0;
+
+	// Periodic timer block at 0xc0030000: 3 channels, control at +0/+4/+8
+	// (bit15 = irq pending on read / write-1-to-clear, bits 14-13 = enable,
+	// low bits = divider), +0x20 = global ack. The app arms channel 2 with
+	// 0xe003 for its frame-pacing tick (event 2, handler 0x3bd64 -> 0x67cc0).
+	uint32_t c0030_r(offs_t offset, uint32_t mem_mask);
+	void c0030_w(offs_t offset, uint32_t data, uint32_t mem_mask);
+	TIMER_CALLBACK_MEMBER(c0030_tick);
+	uint32_t m_c0030regs[3] = { };
+	uint32_t m_c0030_pending = 0;
+	emu_timer *m_c0030_timer = nullptr;
+
+	// PPU (layout matches the GPL32900A guide's 0x93020000 block): +0x33c = TFT
+	// framebuffer pointer, +0x36c = resolution, +0x188/+0x18c = irq enable/status,
+	// +0x1fc = enable. Internal RAMs sit above the register block: +0x1000 palette
+	// (4 banks x 256 entries, one per word slot), +0x2000 sprite attribute RAM
+	// (1024 sprites x 16 bytes), +0x6000 sprite extend RAM, +0x7000 colour map.
+	uint32_t d0500_r(offs_t offset, uint32_t mem_mask);
+	void d0500_w(offs_t offset, uint32_t data, uint32_t mem_mask);
+	uint32_t m_d0500regs[0x400] = { };
+	int m_d0500log = 0;
+	uint16_t m_ppu_palette[0x400] = { };
+	uint16_t m_ppu_sprram[0x2000] = { };
+	uint32_t m_ppu_sprext[0x400] = { };
+	uint32_t m_ppu_cmap[0x300] = { };
+
+	// PPU frame-buffer-mode renderer: a PPU_GO write (+0x1f0) composites the TEXT
+	// layers and sprites into the frame buffer at FBO_ADDR (+0x1e8), then raises
+	// irq status bit 0 (PPU vblank / frame done).
+	void ppu_sprite_dma(uint32_t num);
+	void ppu_render_frame();
+	void ppu_render_text(address_space &space, int n, int depth, uint16_t *out, int width, int height);
+	void ppu_render_sprites(address_space &space, int depth, uint16_t *out, int width, int height);
+	uint16_t ppu_palette_lookup(int bank, int index, bool sprite) const;
+	void ppu_window_rect(int win, int width, int height, int &x0, int &x1, int &y0, int &y1) const;
+	std::vector<uint16_t> m_ppu_linebuf;
+
+	// ADC / touch controller at 0xc00c0000: +0x04 = control/status (bits2:0 =
+	// channel select, bit6 = arm, bit15 = done, bit7 = data valid), +0x08 =
+	// conversion sample. A conversion completes into +0x08 and raises event 29.
+	uint32_t c00c0_r(offs_t offset, uint32_t mem_mask);
+	void c00c0_w(offs_t offset, uint32_t data, uint32_t mem_mask);
+	void adc_convert();
+	uint32_t m_c00c0regs[0x40] = { };
+	bool m_adc_armed = false;
+	int m_c00c0log = 0;
+
+	// UART at 0xc0060000. +0x00 = data (write = TX byte, read = RX byte),
+	// +0x10 = status: bit15 (0x8000) = RX data pending, bit4 (0x10) = RX fifo
+	// empty. The event-14 handler (0x3cd7c) drains RX into the shell's ring
+	// buffer. TX is decoded to the log one line at a time.
+	uint32_t uart_r(offs_t offset, uint32_t mem_mask);
+	void uart_w(offs_t offset, uint32_t data, uint32_t mem_mask);
+	std::string m_uart_txline;
+	uint32_t m_uart_txline_lastlen = 0;
+	std::deque<uint8_t> m_uart_rx;
+
+	// NAND controller register block at 0xd0900000..0xd09001ff.
+	// 0x144 = command, 0x148/0x14c = address, 0x150 = data port (byte at a time),
+	// 0x140 = control/status (bit15 ready), 0x000 = status (bit0 busy).
+	// See notes/nand-boot-analysis.md for the reversed protocol.
+	uint32_t nand_r(offs_t offset, uint32_t mem_mask);
+	void nand_w(offs_t offset, uint32_t data, uint32_t mem_mask);
+	void nand_command(uint8_t cmd);
+	void nand_dma_read();
+	void nand_dma_write();
+	uint32_t m_nandregs[0x80] = { };
+	uint8_t m_nand_cmd = 0;
+	std::vector<uint8_t> m_nand_readbuf;
+	uint32_t m_nand_readpos = 0;
+	// internal page read pointer: a READ (0x30) selects a page and resets the pointer to the
+	// column; each DMA advances it, so main (first 0x800) then spare (next 0x80) come out in order.
+	uint32_t m_nand_bufrow = 0;
+	uint32_t m_nand_bufptr = 0;
+	int m_nandlog = 0;
+};
+
+#endif // MAME_TVGAMES_GENERALPLUS_GPL32611_H
