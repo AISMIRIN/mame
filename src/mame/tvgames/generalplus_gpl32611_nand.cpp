@@ -359,7 +359,9 @@ void aiprismaho_state::aiprismaho(machine_config &config)
 	ARM7(config, m_maincpu, 240'000'000);
 	m_maincpu->set_addrmap(AS_PROGRAM, &aiprismaho_state::arm_map);
 
-	SCREEN(config, m_screen, SCREEN_TYPE_RASTER);
+	// SCREEN_TYPE_LCD: square pixels, so the 480x800 visarea yields the panel's
+	// native 3:5 portrait aspect (RASTER would fall back to a 4:3 physical aspect).
+	SCREEN(config, m_screen, SCREEN_TYPE_LCD);
 	m_screen->set_refresh_hz(60);
 	m_screen->set_size(480, 820);
 	m_screen->set_visarea(0, 480-1, 0, 800-1); // 480x800 portrait panel (PPU res reg d050036c = 0x01e00320)
