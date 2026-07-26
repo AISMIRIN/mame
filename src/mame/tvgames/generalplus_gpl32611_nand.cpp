@@ -239,7 +239,14 @@ uint32_t aiprismaho_state::board_gpio_in(uint32_t reg, uint32_t data)
 	if (reg == 0xc0)
 	{
 		data &= ~0x4040;
-		if (m_io_home->read() & 1)
+		// The button doubles as the power switch, and early boot checks that
+		// power-on was legitimate: a boot with neither the button still held
+		// (0x53c34) nor an RTC alarm wake pending powers straight back off
+		// (0x53c9c -> shutdown at 0x6f6f8). On hardware the user is still
+		// holding the button at that point, so hold it through the check
+		// window; the pass is latched (0x54174 advances the state machine),
+		// so releasing afterwards is safe.
+		if ((m_io_home->read() & 1) || machine().time() < attotime::from_msec(2000))
 			data |= 0x4000;
 	}
 	// GPIO data input at +0x20: SDA input (bit 0x40) is driven by the touch I2C

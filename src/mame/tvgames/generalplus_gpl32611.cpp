@@ -77,6 +77,23 @@ bool generalplus_gpl32611_soc_state::nvram_read(util::read_stream &file)
 	}
 
 	logerror("nvram_read: restored %u NAND pages\n", pagecount);
+
+	// Optional trailer: the RTC macro's battery-backed scratch registers.
+	// Files from before the trailer existed simply end here.
+	uint8_t tag[8];
+	auto const [terr, tact] = read(file, tag, sizeof(tag));
+	if (!terr && tact == sizeof(tag) && !memcmp(tag, "RTCMACRO", 8))
+	{
+		uint8_t regs[sizeof(m_rtc_regs)];
+		auto const [rerr, ract] = read(file, regs, sizeof(regs));
+		if (rerr || ract != sizeof(regs))
+			logerror("nvram_read: truncated RTC trailer, keeping power-loss defaults\n");
+		else
+		{
+			memcpy(m_rtc_regs, regs, sizeof(m_rtc_regs));
+			logerror("nvram_read: restored RTC macro registers\n");
+		}
+	}
 	return true;
 }
 
@@ -116,6 +133,12 @@ bool generalplus_gpl32611_soc_state::nvram_write(util::write_stream &file)
 		if (std::get<0>(write(file, &m_nand_data[uint64_t(p) * pagesize], pagesize)))
 			return false;
 	}
+
+	// Trailer: the RTC macro's battery-backed scratch registers.
+	if (std::get<0>(write(file, "RTCMACRO", 8)))
+		return false;
+	if (std::get<0>(write(file, m_rtc_regs, sizeof(m_rtc_regs))))
+		return false;
 
 	logerror("nvram_write: stored %u modified NAND pages\n", count);
 	return true;
@@ -648,16 +671,26 @@ void generalplus_gpl32611_soc_state::c0000_w(offs_t offset, uint32_t data, uint3
 
 TIMER_CALLBACK_MEMBER(generalplus_gpl32611_soc_state::rtc_tick)
 {
-	if (++m_rtc_sec < 60)
-		return;
-	m_rtc_sec = 0;
-	if (++m_rtc_min < 60)
-		return;
-	m_rtc_min = 0;
-	if (++m_rtc_hour < 24)
-		return;
-	m_rtc_hour = 0;
-	m_rtc_day = (m_rtc_day + 1) & 0xfff;
+	if (++m_rtc_sec >= 60)
+	{
+		m_rtc_sec = 0;
+		if (++m_rtc_min >= 60)
+		{
+			m_rtc_min = 0;
+			if (++m_rtc_hour >= 24)
+			{
+				m_rtc_hour = 0;
+				m_rtc_day = (m_rtc_day + 1) & 0xfff;
+			}
+		}
+	}
+
+	// Latch the second interrupt, and the alarm interrupt on a time match.
+	// The app polls these through status (idx 9) AND enable (idx 10), so
+	// latching regardless of the enable mask costs nothing when disabled.
+	m_rtc_int_status |= 0x20;
+	if (m_rtc_sec == (m_rtc_regs[5] & 0x3f) && m_rtc_min == (m_rtc_regs[6] & 0x3f) && m_rtc_hour == (m_rtc_regs[7] & 0x1f))
+		m_rtc_int_status |= 0x10;
 }
 
 uint32_t generalplus_gpl32611_soc_state::rtc_read_reg(uint32_t idx)
@@ -670,11 +703,12 @@ uint32_t generalplus_gpl32611_soc_state::rtc_read_reg(uint32_t idx)
 	case 2:  data = m_rtc_hour; break;
 	case 3:  data = m_rtc_day & 0xff; break;        // 12-bit day counter, low byte
 	case 4:  data = (m_rtc_day >> 8) & 0x0f; break; // day counter, high nibble
-	// The remaining registers are the part's battery-backed scratch: they read
-	// back what was written, and 0xff (the reset value) until something does.
-	// The app treats idx 8 reading 0x1e as "this RTC has been set up" (its
-	// check at 0x60d9c), so never reading writes back is what made it run the
-	// date/time wizard on every boot and overwrite the saved settings.
+	// The control register's write key (bit 6) reads back clear: the app ORs
+	// it into every store, but its "has this RTC been set up" test (0x60d9c)
+	// compares the whole byte against 0x1e, which has it clear.
+	case 8:  data = m_rtc_regs[8] & ~0x40; break;
+	case 9:  data = m_rtc_int_status; break;
+	// The rest is the part's battery-backed scratch and reads back as stored.
 	default: data = m_rtc_regs[idx & 0x1f]; break;
 	}
 	if (m_rtclog < 400)
@@ -688,7 +722,7 @@ uint32_t generalplus_gpl32611_soc_state::rtc_read_reg(uint32_t idx)
 
 void generalplus_gpl32611_soc_state::rtc_write_reg(uint32_t idx, uint32_t v)
 {
-	if (m_rtclog < 400)
+	if (m_rtclog < 400 || idx >= 5)
 	{
 		logerror("RTCLOG W idx=%2u <- %3u  [%02u:%02u:%02u day=%u] (pc=%08x)\n",
 				idx, v & 0xff, m_rtc_hour, m_rtc_min, m_rtc_sec, m_rtc_day, m_maincpu->pc());
@@ -701,6 +735,11 @@ void generalplus_gpl32611_soc_state::rtc_write_reg(uint32_t idx, uint32_t v)
 	case 2: m_rtc_hour = v % 24; break;
 	case 3: m_rtc_day = (m_rtc_day & 0xf00) | (v & 0xff); break;
 	case 4: m_rtc_day = (m_rtc_day & 0x0ff) | ((v & 0x0f) << 8); break;
+	// Interrupt status is write-1-to-clear: the app's tick handler (0x32c20)
+	// services each pending-and-enabled bit and writes that bit back. If the
+	// write were stored instead, the bit would read as pending again on the
+	// next tick and the handler would service it forever.
+	case 9: m_rtc_int_status &= ~v; break;
 	default: m_rtc_regs[idx & 0x1f] = v; break;
 	}
 }
@@ -2165,9 +2204,10 @@ void generalplus_gpl32611_soc_state::machine_start()
 	// on its backup cell, and run it from a 1Hz tick from there.
 	system_time systime;
 	machine().base_datetime(systime);
-	// Reset value of the scratch registers is 0xff, as on a part that has just
-	// been powered with no backup cell.
-	std::fill(std::begin(m_rtc_regs), std::end(m_rtc_regs), 0xff);
+	// The scratch registers clear when backup power is lost (the part's
+	// "reliable code" behaviour), so a session without saved NVRAM starts
+	// from all-zero, and nvram_read() restores them when a save exists.
+	std::fill(std::begin(m_rtc_regs), std::end(m_rtc_regs), 0x00);
 	m_rtc_sec = systime.local_time.second % 60;
 	m_rtc_min = systime.local_time.minute % 60;
 	m_rtc_hour = systime.local_time.hour % 24;
@@ -2206,6 +2246,7 @@ void generalplus_gpl32611_soc_state::machine_start()
 	save_item(NAME(m_c0000regs));
 	save_item(NAME(m_c0090regs));
 	save_item(NAME(m_rtc_regs));
+	save_item(NAME(m_rtc_int_status));
 	save_item(NAME(m_rtc_sec));
 	save_item(NAME(m_rtc_min));
 	save_item(NAME(m_rtc_hour));

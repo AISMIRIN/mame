@@ -52,11 +52,14 @@ protected:
 	//   u32 le      page size in bytes (must match m_nand_pagesize)
 	//   u32 le      number of page records that follow
 	//   records:    u32 le page index, then page-size bytes of data
+	//   "RTCMACRO"  optional trailer tag, 8 bytes
+	//   32 bytes    RTC macro scratch registers (battery-backed on hardware)
 	//
 	// Storing whole pages keeps the file self-describing and lets the FTL's
 	// spare-area bookkeeping (bad-block marks, ECC parity, generation counts)
 	// ride along with the data it belongs to. A boot writes on the order of
-	// 400 pages, so the file stays under a megabyte.
+	// 400 pages, so the file stays under a megabyte. The trailer is optional
+	// so files from before it existed still load.
 	virtual void nvram_default() override;
 	virtual bool nvram_read(util::read_stream &file) override;
 	virtual bool nvram_write(util::write_stream &file) override;
@@ -217,12 +220,22 @@ private:
 
 	// SD host / RTC window at 0xc0090000. RTC register file behind it:
 	// index in +0x08 (idx<<3, bit0 = write), data via +0x0c (write) / +0x10
-	// (read). idx 0-2 = sec/min/hour, 3-4 = 12-bit day counter, 8 = control.
+	// (read). idx 0-2 = sec/min/hour, 3-4 = 12-bit day counter, 5-7 = alarm
+	// sec/min/hour, 8 = control (bit 6 is a write-key the app sets on every
+	// store and expects to read back clear), 9 = interrupt status
+	// (write-1-to-clear; bit 5 = 1Hz second tick, bit 4 = alarm match),
+	// 10 = interrupt enable. The app's per-tick handler (0x32c20) polls
+	// status AND enable and clears each bit it services, so status bits that
+	// read back set forever put it in an endless service loop.
 	uint32_t c0090_r(offs_t offset, uint32_t mem_mask);
 	void c0090_w(offs_t offset, uint32_t data, uint32_t mem_mask);
 	uint32_t m_c0090regs[0x40] = { };
 	int m_c0090log = 0;
+	// Battery-backed macro registers other than the time counter. All zero
+	// after a power loss (the part's "reliable code" behaviour); persisted
+	// via the NVRAM trailer so state the app stores here survives sessions.
 	uint8_t m_rtc_regs[32] = { };
+	uint8_t m_rtc_int_status = 0;
 	// The RTC counts in its own registers, like the part does: a 1Hz tick
 	// carries seconds into minutes, minutes into hours and hours into a 12-bit
 	// day counter, and a write simply replaces a field. Modelling it as a
