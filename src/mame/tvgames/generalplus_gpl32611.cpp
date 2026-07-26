@@ -882,6 +882,30 @@ void generalplus_gpl32611_soc_state::c00c0_w(offs_t offset, uint32_t data, uint3
 
 
 /*****************************************************************************
+    SPU at 0xd0400000 - register file only, see the header.
+*****************************************************************************/
+
+uint32_t generalplus_gpl32611_soc_state::d0400_r(offs_t offset, uint32_t mem_mask)
+{
+	const uint32_t reg = offset * 4;
+	uint32_t data;
+
+	switch (reg)
+	{
+	case 0x0e3c:
+	case 0x0ebc: data = 0; break;   // no channel engine yet: nothing is running
+	default:     data = m_spuregs[offset & 0x7ff]; break;
+	}
+	return data;
+}
+
+void generalplus_gpl32611_soc_state::d0400_w(offs_t offset, uint32_t data, uint32_t mem_mask)
+{
+	m_spuregs[offset & 0x7ff] = data;
+}
+
+
+/*****************************************************************************
     Audio DAC at 0xc00d0000 - see the header for the reversed register layout.
 *****************************************************************************/
 
@@ -2007,6 +2031,9 @@ void generalplus_gpl32611_soc_state::arm_map(address_map &map)
 	// ADC / touch controller (event 29 = conversion complete, handler 0x2dc40).
 	map(0xc00c0000, 0xc00c00ff).rw(FUNC(generalplus_gpl32611_soc_state::c00c0_r), FUNC(generalplus_gpl32611_soc_state::c00c0_w));
 
+	// SPU: globals at +0x0e00, channel attribute sets at +0x1000, phase at +0x1800.
+	map(0xd0400000, 0xd0401fff).rw(FUNC(generalplus_gpl32611_soc_state::d0400_r), FUNC(generalplus_gpl32611_soc_state::d0400_w));
+
 	// Audio DAC, two channels 0x20 apart (events 30/31 = fifo refill).
 	map(0xc00d0000, 0xc00d003f).rw(FUNC(generalplus_gpl32611_soc_state::c00d0_r), FUNC(generalplus_gpl32611_soc_state::c00d0_w));
 
@@ -2154,6 +2181,7 @@ void generalplus_gpl32611_soc_state::machine_start()
 	save_item(NAME(m_ppu_cmap));
 	save_item(NAME(m_c00c0regs));
 	save_item(NAME(m_adc_armed));
+	save_item(NAME(m_spuregs));
 	save_item(NAME(m_c00d0regs));
 	save_item(NAME(m_dac_fifo));
 	save_item(NAME(m_dac_fifo_head));

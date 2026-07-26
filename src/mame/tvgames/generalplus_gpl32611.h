@@ -301,6 +301,26 @@ private:
 	bool m_adc_armed = false;
 	int m_c00c0log = 0;
 
+	// SPU (sound) at 0xd0400000: globals at +0x0e00 (with a +0x80 mirror for
+	// channels 16-31), 32 channel attribute sets at +0x1000 and 32 phase sets
+	// at +0x1800, both with a 0x40 stride (GPL32900A guide ch.29).
+	//
+	// Only the register file is modelled: there is no channel engine yet, so
+	// channel status reports nothing running. That matches what unmapped reads
+	// used to give and is what lets the firmware get on with programming
+	// channels - claiming a channel was busy leaves it polling status forever.
+	//
+	// What the firmware programs, for when the engine is written: wave and
+	// loop addresses are 16-bit WORD addresses (every armed channel's wave
+	// address, doubled, lands exactly 0x20 bytes into a buffer the system DMA
+	// had just filled), mode bit15 selects ADPCM, and phase 0x7482 works out
+	// to 16kHz through the guide's Phase = rate * 2^19 / 281.25kHz. Playback
+	// is streamed as A/B buffers refilled 512 bytes at a time, so the engine
+	// needs the loop-and-interrupt path rather than just end-code detection.
+	uint32_t d0400_r(offs_t offset, uint32_t mem_mask);
+	void d0400_w(offs_t offset, uint32_t data, uint32_t mem_mask);
+	uint32_t m_spuregs[0x800] = { };
+
 	// Audio DAC at 0xc00d0000: two channels 0x20 apart, each with a 16-entry
 	// sample fifo. Reversed from the firmware's init (0x2eb24 / 0x2eb84) and
 	// its fifo-refill handlers (0x2e904, 0x2e9d0):
