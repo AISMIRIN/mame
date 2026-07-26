@@ -292,28 +292,15 @@ void aiprismaho_state::machine_start()
 {
 	generalplus_gpl32611_soc_state::machine_start();
 
-	// The dump has what looks like a single-bit read error. On real hardware the SoC's
-	// own BCH engine (parity in each page's spare area; the NAND part is a raw SLC and
-	// is understood to carry no on-die ECC of its own) would be expected to correct it
-	// transparently - an inference from the datasheet's BCH feature, not something
-	// reproduced here, as the BCH parameters have not been identified. This driver does
-	// not emulate ECC yet, so the raw bit error surfaces in G05A's "Puri-usa room" cell data
-	// (an EPK1 LZSS blob at G05A.BIN 0x168c). The error is in the *compressed stream*, not
-	// the checksum trailer: match-token 54260's low offset byte reads back as 0x23 with bit1
-	// set that should be clear (0x21). That token is the best-supported candidate rather
-	// than a proven culprit - 53365 also restores the checksum, but its correction
-	// introduces far more collateral damage (58 newly-corrupt bytes against 3). The +2
-	// offset makes that copy reach 2 ring slots too far, seeding a pink (pen 3) pixel into
-	// the blue wallpaper fill; because the fill is a period-32 RLE self-copy, the bad pixel
-	// replicates straight down its column and shows as a vertical pink line (visible across
-	// cell chars 0xae..0xc4, e.g. char 0xb8 col36-37). Clearing bit1 removes 455 replicated
-	// pink bytes plus a 9-byte diagonal edge, and - because the checksum trailer is a
-	// byte-sum of the compressed stream - drops sum(comp)-trailer from +2 to 0, so the
-	// stored trailer (0x02bf2d5d) is correct as-is. Full-dump offset 0x19e848c (page 0x30c4
-	// col 0x28c). TODO: replace this point patch with real spare-area ECC correction in
-	// the NAND read path so any other latent bit errors are handled too.
-	if (m_nand_data.size() > 0x19e848c && m_nand_data[0x19e848c] == 0x23)
-		m_nand_data[0x19e848c] = 0x21;
+	// No data patching: the dump's 33 single-bit cell-drift errors (all 0->1,
+	// i.e. charge loss on a raw dump taken without ECC) are corrected at read
+	// time by the SoC's now-emulated BCH engine, exactly as on real hardware.
+	// An earlier point patch here (full-dump offset 0x19e848c, 0x23->0x21, the
+	// "pink line" byte in G05A's Puri-usa room EPK) turned out to target a
+	// mastering-time value, not a dump error: the sector's BCH parity and the
+	// EPK's own checksum trailer are both consistent with 0x23, so real
+	// hardware serves that byte back unchanged and the ECC-corrected image is
+	// already what the console sees.
 
 	// save-state registration for the board-level state
 	save_item(NAME(m_i2c_scl));

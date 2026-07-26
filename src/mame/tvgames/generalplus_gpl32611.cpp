@@ -13,6 +13,339 @@ uint32_t generalplus_gpl32611_soc_state::unk_d000003c_r(offs_t offset, uint32_t 
 	return machine().rand();
 }
 
+
+/*****************************************************************************
+    NAND spare-area BCH codec (see the header for the code parameters and
+    how they were identified from the dump).
+*****************************************************************************/
+
+void generalplus_gpl32611_soc_state::bch_init()
+{
+	// GF(2^14) antilog/log tables
+	uint32_t x = 1;
+	for (int i = 0; i < BCH_GF_N; i++)
+	{
+		m_bch_exp[i] = x;
+		m_bch_log[x] = i;
+		x <<= 1;
+		if (x & (1 << BCH_GF_M))
+			x ^= BCH_PRIM_POLY;
+	}
+	for (int i = 0; i < BCH_GF_N; i++)
+		m_bch_exp[BCH_GF_N + i] = m_bch_exp[i];
+	m_bch_log[0] = -1;
+
+	auto gf_mul = [this](uint16_t a, uint16_t b) -> uint16_t
+	{
+		return (a && b) ? m_bch_exp[m_bch_log[a] + m_bch_log[b]] : 0;
+	};
+
+	// generator polynomial: product of the minimal polynomials of
+	// alpha^1 .. alpha^(2t), degree 224. m_bch_gen[i] = coefficient of x^i.
+	std::vector<uint8_t> used(BCH_GF_N, 0);
+	std::vector<uint8_t> gen = { 1 };
+	for (int i = 1; i <= 2 * BCH_T; i++)
+	{
+		if (used[i])
+			continue;
+		// minimal polynomial of alpha^i: roots are the conjugacy class {i*2^k}
+		std::vector<uint16_t> mp = { 1 };
+		int e = i;
+		do
+		{
+			used[e] = 1;
+			std::vector<uint16_t> nx(mp.size() + 1, 0);
+			for (size_t j = 0; j < mp.size(); j++)
+			{
+				nx[j + 1] ^= mp[j];
+				nx[j] ^= gf_mul(mp[j], m_bch_exp[e]);
+			}
+			mp = std::move(nx);
+			e = (e * 2) % BCH_GF_N;
+		} while (e != i);
+		std::vector<uint8_t> ng(gen.size() + mp.size() - 1, 0);
+		for (size_t a = 0; a < gen.size(); a++)
+			if (gen[a])
+				for (size_t b = 0; b < mp.size(); b++)
+					ng[a + b] ^= (mp[b] & 1);
+		gen = std::move(ng);
+	}
+	std::copy(gen.begin(), gen.end(), m_bch_gen);
+
+	// bit-reversal table for the LSB-first wire format
+	for (int v = 0; v < 256; v++)
+	{
+		uint8_t r = 0;
+		for (int b = 0; b < 8; b++)
+			if (v & (1 << b))
+				r |= 0x80 >> b;
+		m_bch_rev8[v] = r;
+	}
+
+	// byte-stepping remainder table: m_bch_mod8[v] = remainder of the 8-bit
+	// value v (MSB-first) placed just above the 224-bit remainder register.
+	// Register layout: w[0] bit63..w[2] bit0 = x^223..x^32, w[3] bits63..32 =
+	// x^31..x^0 (the low half of w[3] is unused).
+	for (int v = 0; v < 256; v++)
+	{
+		uint8_t bits[232] = { }; // bits[i] = coefficient of x^(231-i)
+		for (int b = 0; b < 8; b++)
+			bits[b] = (v >> (7 - b)) & 1;
+		for (int i = 0; i < 8; i++)
+		{
+			if (!bits[i])
+				continue;
+			for (int j = 0; j <= BCH_PAR_BITS; j++)
+				bits[231 - (7 - i + j)] ^= m_bch_gen[j];
+		}
+		bch_rem r{};
+		for (int e = 223; e >= 0; e--)
+		{
+			if (!bits[231 - e])
+				continue;
+			const int pos = 223 - e;
+			const int word = pos / 64;
+			const int off = (word == 3) ? (63 - (pos - 192)) : (63 - (pos % 64));
+			r.w[word] |= uint64_t(1) << off;
+		}
+		m_bch_mod8[v] = r;
+	}
+}
+
+// Remainder of input * x^224 modulo the generator, processing the wire-format
+// bytes (LSB-first per byte) through the MSB-first division register.
+generalplus_gpl32611_soc_state::bch_rem generalplus_gpl32611_soc_state::bch_remainder(const uint8_t *bytes, int n) const
+{
+	bch_rem r{};
+	for (int i = 0; i < n; i++)
+	{
+		const uint8_t top = uint8_t(r.w[0] >> 56);
+		r.w[0] = (r.w[0] << 8) | (r.w[1] >> 56);
+		r.w[1] = (r.w[1] << 8) | (r.w[2] >> 56);
+		r.w[2] = (r.w[2] << 8) | (r.w[3] >> 56);
+		r.w[3] = (r.w[3] << 8);
+		const bch_rem &t = m_bch_mod8[top ^ m_bch_rev8[bytes[i]]];
+		r.w[0] ^= t.w[0];
+		r.w[1] ^= t.w[1];
+		r.w[2] ^= t.w[2];
+		r.w[3] ^= t.w[3];
+	}
+	return r;
+}
+
+void generalplus_gpl32611_soc_state::bch_encode(const uint8_t *data, uint8_t *parity)
+{
+	const bch_rem r = bch_remainder(data, BCH_DATA_BYTES);
+	for (int i = 0; i < BCH_PAR_BYTES; i++)
+	{
+		uint8_t byte = 0;
+		for (int b = 0; b < 8; b++)
+		{
+			const int pos = i * 8 + b;
+			const int word = pos / 64;
+			const int off = (word == 3) ? (63 - (pos - 192)) : (63 - (pos % 64));
+			if ((r.w[word] >> off) & 1)
+				byte |= 0x80 >> b;
+		}
+		parity[i] = m_bch_rev8[byte];
+	}
+}
+
+int generalplus_gpl32611_soc_state::bch_decode(uint8_t *data, uint8_t *parity)
+{
+	uint8_t cw[BCH_DATA_BYTES + BCH_PAR_BYTES];
+	memcpy(cw, data, BCH_DATA_BYTES);
+	memcpy(cw + BCH_DATA_BYTES, parity, BCH_PAR_BYTES);
+	const bch_rem r = bch_remainder(cw, BCH_DATA_BYTES + BCH_PAR_BYTES);
+	if (!(r.w[0] | r.w[1] | r.w[2] | r.w[3]))
+		return 0;
+
+	auto gf_mul = [this](uint16_t a, uint16_t b) -> uint16_t
+	{
+		return (a && b) ? m_bch_exp[m_bch_log[a] + m_bch_log[b]] : 0;
+	};
+
+	// syndromes S_i = r(alpha^i); the remainder register holds bit pos p as
+	// coefficient of x^(223-p)
+	uint16_t synd[2 * BCH_T + 1] = { };
+	for (int i = 1; i <= 2 * BCH_T; i++)
+	{
+		uint16_t s = 0;
+		for (int pos = 0; pos < BCH_PAR_BITS; pos++)
+		{
+			const int word = pos / 64;
+			const int off = (word == 3) ? (63 - (pos - 192)) : (63 - (pos % 64));
+			if ((r.w[word] >> off) & 1)
+				s ^= m_bch_exp[(int64_t(i) * (223 - pos)) % BCH_GF_N];
+		}
+		synd[i] = s;
+	}
+
+	// Berlekamp-Massey: find the error locator polynomial C(x), degree L
+	uint16_t elp[2 * BCH_T + 2] = { }, prev[2 * BCH_T + 2] = { }, tmp[2 * BCH_T + 2];
+	elp[0] = 1;
+	prev[0] = 1;
+	int lc = 0, shift = 1;
+	uint16_t bd = 1;
+	for (int n = 0; n < 2 * BCH_T; n++)
+	{
+		uint16_t d = synd[n + 1];
+		for (int i = 1; i <= lc; i++)
+			d ^= gf_mul(elp[i], synd[n + 1 - i]);
+		if (d == 0)
+		{
+			shift++;
+		}
+		else
+		{
+			const uint16_t coef = gf_mul(d, m_bch_exp[BCH_GF_N - m_bch_log[bd]]);
+			if (2 * lc <= n)
+			{
+				memcpy(tmp, elp, sizeof(tmp));
+				for (int i = 0; i + shift <= 2 * BCH_T + 1; i++)
+					if (prev[i])
+						elp[i + shift] ^= gf_mul(coef, prev[i]);
+				lc = n + 1 - lc;
+				memcpy(prev, tmp, sizeof(prev));
+				bd = d;
+				shift = 1;
+			}
+			else
+			{
+				for (int i = 0; i + shift <= 2 * BCH_T + 1; i++)
+					if (prev[i])
+						elp[i + shift] ^= gf_mul(coef, prev[i]);
+				shift++;
+			}
+		}
+	}
+	if (lc > BCH_T)
+		return -1;
+
+	// Chien search. The byte-wise division computed remainder of input*x^224,
+	// so the syndromes carry an extra alpha^(224*i) factor: probe exponent
+	// e+224 for codeword coefficient x^e.
+	int found = 0;
+	for (int e = 0; e < BCH_CW_BITS && found < lc; e++)
+	{
+		const int me = (BCH_GF_N - ((e + BCH_PAR_BITS) % BCH_GF_N)) % BCH_GF_N;
+		uint16_t v = 0;
+		for (int i = 0; i <= lc; i++)
+			if (elp[i])
+				v ^= gf_mul(elp[i], m_bch_exp[(int64_t(i) * me) % BCH_GF_N]);
+		if (v == 0)
+		{
+			found++;
+			const int j = BCH_CW_BITS - 1 - e; // bit index, LSB-first per byte
+			const int byte = j >> 3;
+			if (byte < BCH_DATA_BYTES)
+				data[byte] ^= 1 << (j & 7);
+			else
+				parity[byte - BCH_DATA_BYTES] ^= 1 << (j & 7);
+		}
+	}
+	if (found != lc)
+		return -1;
+	return found;
+}
+
+// A start pulse on d0800014 runs one ECC pass over the page buffers the
+// firmware DMA'd to/from the NAND: 2048 bytes of main data at [+0x04] and the
+// 128-byte spare area at [+0x08], holding two codewords as described in the
+// header. The low command byte at [+0x00] selects the operation - observed
+// values are 0x20000011 (boot-time read) and 0x00010311 (runtime read), both
+// low byte 0x11 = decode/correct, and 0x00010301, low byte 0x01 = encode
+// (parity generation for the FTL's page-program path; without it, pages the
+// firmware writes would keep stale parity and later reads would "correct"
+// live FTL bytes back to their old values).
+//
+// Decode applies corrections straight back to the RAM buffers and latches the
+// corrected-bit count into +0x24. Sectors whose parity is all 0xff (erased
+// pages, and the raw "NAND" config pages 0..1023 which carry no ECC at all)
+// are passed through untouched with a count of 0.
+void generalplus_gpl32611_soc_state::ecc_engine_run()
+{
+	address_space &space = m_maincpu->space(AS_PROGRAM);
+	const uint32_t cmd = m_d0800regs[0x00 / 4];
+	const uint32_t mainbuf = m_d0800regs[0x04 / 4];
+	const uint32_t sparebuf = m_d0800regs[0x08 / 4];
+	const uint8_t op = cmd & 0xff;
+
+	if (op != 0x11 && op != 0x01)
+	{
+		if (m_ecclog < 200)
+			logerror("ECCLOG ignored start with cmd=%08x main=%08x spare=%08x (pc=%08x)\n",
+					cmd, mainbuf, sparebuf, m_maincpu->pc());
+		m_ecclog++;
+		return;
+	}
+
+	uint32_t total = 0;
+	for (int s = 0; s < 2; s++)
+	{
+		uint8_t data[BCH_DATA_BYTES], parity[BCH_PAR_BYTES];
+		for (int i = 0; i < 0x400; i++)
+			data[i] = space.read_byte(mainbuf + s * 0x400 + i);
+		for (int i = 0; i < 4; i++)
+			data[0x400 + i] = space.read_byte(sparebuf + s * 0x20 + i);
+
+		if (op == 0x01) // encode: generate parity into the spare buffer
+		{
+			bch_encode(data, parity);
+			for (int i = 0; i < BCH_PAR_BYTES; i++)
+				space.write_byte(sparebuf + s * 0x20 + 4 + i, parity[i]);
+			if (m_ecclog < 400)
+				logerror("ECCLOG encode main=%08x spare=%08x s%d cmd=%08x user=%02x %02x %02x %02x (pc=%08x)\n",
+						mainbuf, sparebuf, s, cmd, data[0x400], data[0x401], data[0x402], data[0x403], m_maincpu->pc());
+			m_ecclog++;
+			continue;
+		}
+
+		for (int i = 0; i < BCH_PAR_BYTES; i++)
+			parity[i] = space.read_byte(sparebuf + s * 0x20 + 4 + i);
+
+		bool no_parity = true;
+		for (int i = 0; i < BCH_PAR_BYTES && no_parity; i++)
+			no_parity = (parity[i] == 0xff);
+		if (no_parity)
+			continue;
+
+		uint8_t orig_data[BCH_DATA_BYTES], orig_parity[BCH_PAR_BYTES];
+		memcpy(orig_data, data, sizeof(orig_data));
+		memcpy(orig_parity, parity, sizeof(orig_parity));
+
+		const int nerr = bch_decode(data, parity);
+		if (nerr < 0)
+		{
+			if (m_ecclog < 200)
+				logerror("ECCLOG uncorrectable sector: main=%08x spare=%08x s%d cmd=%08x (pc=%08x)\n",
+						mainbuf, sparebuf, s, cmd, m_maincpu->pc());
+			m_ecclog++;
+			continue;
+		}
+		if (nerr == 0)
+			continue;
+
+		total += nerr;
+		for (int i = 0; i < BCH_DATA_BYTES; i++)
+			if (data[i] != orig_data[i])
+			{
+				space.write_byte((i < 0x400) ? (mainbuf + s * 0x400 + i) : (sparebuf + s * 0x20 + i - 0x400), data[i]);
+				logerror("ECCLOG corrected main=%08x s%d byte %03x: %02x -> %02x\n",
+						mainbuf, s, i, orig_data[i], data[i]);
+			}
+		for (int i = 0; i < BCH_PAR_BYTES; i++)
+			if (parity[i] != orig_parity[i])
+			{
+				space.write_byte(sparebuf + s * 0x20 + 4 + i, parity[i]);
+				logerror("ECCLOG corrected main=%08x s%d parity byte %02x: %02x -> %02x\n",
+						mainbuf, s, i, orig_parity[i], parity[i]);
+			}
+	}
+
+	m_d0800regs[0x24 / 4] = total;
+}
+
 uint32_t generalplus_gpl32611_soc_state::d0800_r(offs_t offset, uint32_t mem_mask)
 {
 	uint32_t data;
@@ -36,10 +369,14 @@ uint32_t generalplus_gpl32611_soc_state::d0800_r(offs_t offset, uint32_t mem_mas
 
 void generalplus_gpl32611_soc_state::d0800_w(offs_t offset, uint32_t data, uint32_t mem_mask)
 {
+	const uint32_t old = m_d0800regs[offset & 0x3f];
 	m_d0800regs[offset & 0x3f] = data;
 
 	if (m_d0800log < 120)
 		logerror("D0800LOG %03d W %08x =  %08x (pc=%08x)\n", m_d0800log++, 0xd0800000 + offset * 4, data, m_maincpu->pc());
+
+	if ((offset * 4) == 0x014 && (data & 1) && !(old & 1)) // start pulse (0 -> 1)
+		ecc_engine_run();
 }
 
 void generalplus_gpl32611_soc_state::update_irq()
@@ -1427,6 +1764,9 @@ void generalplus_gpl32611_soc_state::machine_start()
 	// marks at runtime, and stalls in retry loops if program/erase fail.
 	uint8_t const *const nand = memregion("nand")->base();
 	m_nand_data.assign(nand, nand + memregion("nand")->bytes());
+
+	// BCH codec tables for the ECC engine (deterministic, not saved)
+	bch_init();
 
 	// 1kHz tick for the c0030000 frame-pacing timer block
 	m_c0030_timer = timer_alloc(FUNC(generalplus_gpl32611_soc_state::c0030_tick), this);

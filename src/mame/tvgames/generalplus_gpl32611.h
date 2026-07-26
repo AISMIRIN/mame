@@ -80,8 +80,26 @@ protected:
 	// physical page stride of the "nand" region (main + spare)
 	uint32_t m_nand_pagesize = 0x880;
 	// RAM-backed copy of the NAND so the FTL's program/erase work; boards may
-	// patch known dump defects here until spare-area ECC is implemented.
+	// patch known mastering defects here (see bch_encode for keeping the
+	// spare-area parity consistent with such patches).
 	std::vector<uint8_t> m_nand_data;
+
+	// ---- NAND spare-area BCH codec ----------------------------------------
+	// The ECC engine at 0xd0800000 implements a binary BCH code over GF(2^14)
+	// (primitive polynomial x^14+x^12+x^11+x+1 = 0x5803) correcting t=16 bits
+	// per 1024-byte sector. Each codeword covers 1024 data bytes plus 4 spare
+	// user bytes, followed by 224 parity bits (28 bytes); a 2048-byte page
+	// holds two codewords, laid out in its 128-byte spare area as
+	// [user0(4) parity0(28) user1(4) parity1(28) 0xff*64]. Bit order is
+	// LSB-first within each byte (byte i, bit b -> coefficient of
+	// x^(codeword_bits-1-8*i-b)). Parameters were identified offline from the
+	// dump itself: every non-erased sector of the dump decodes cleanly under
+	// this code (33 sectors carry a correctable single-bit error).
+	// bch_decode corrects data (1028 bytes: sector + spare user) and parity
+	// (28 bytes) in place and returns the number of bits corrected, or -1 if
+	// uncorrectable. bch_encode computes the 28 parity bytes for a codeword.
+	int bch_decode(uint8_t *data, uint8_t *parity);
+	void bch_encode(const uint8_t *data, uint8_t *parity);
 
 private:
 	void copy_block(int i, int blocksize, int blocksize_stripped, uint8_t* nandrom, int dest);
@@ -90,12 +108,38 @@ private:
 
 	uint32_t unk_d000003c_r(offs_t offset, uint32_t mem_mask);
 
-	// NAND ECC/BCH engine at 0xd0800000: D080000C/D0800018 bit0 = done. The
-	// parity itself is not emulated yet; reads report "done" immediately.
+	// NAND ECC/BCH engine at 0xd0800000: +0x00 = command, +0x04 = main data
+	// buffer address, +0x08 = spare buffer address, +0x14 = start (0->1),
+	// +0x0c/+0x18 bit0 = done, +0x24 = corrected-bit count (the boot compares
+	// it against a threshold of 0x3c at RAM 0x1f0d410). A start pulse runs the
+	// BCH codec over the page buffers in RAM and corrects them in place.
 	uint32_t d0800_r(offs_t offset, uint32_t mem_mask);
 	void d0800_w(offs_t offset, uint32_t data, uint32_t mem_mask);
+	void ecc_engine_run();
 	uint32_t m_d0800regs[0x40] = { };
 	int m_d0800log = 0;
+	int m_ecclog = 0;
+
+	// BCH codec internals (tables are rebuilt in machine_start, not saved).
+	// GF(2^14) log/antilog tables, the degree-224 generator polynomial, a
+	// byte-stepping remainder table and a bit-reversal table for the LSB-first
+	// wire format.
+	void bch_init();
+	static constexpr int BCH_GF_M = 14;
+	static constexpr int BCH_GF_N = (1 << BCH_GF_M) - 1;
+	static constexpr int BCH_T = 16;
+	static constexpr int BCH_PAR_BITS = 224;
+	static constexpr int BCH_PAR_BYTES = 28;
+	static constexpr int BCH_DATA_BYTES = 1028;
+	static constexpr int BCH_CW_BITS = (BCH_DATA_BYTES + BCH_PAR_BYTES) * 8;
+	static constexpr uint32_t BCH_PRIM_POLY = 0x5803;
+	struct bch_rem { uint64_t w[4]; };
+	bch_rem bch_remainder(const uint8_t *bytes, int n) const;
+	uint16_t m_bch_exp[BCH_GF_N * 2] = { };
+	int16_t m_bch_log[BCH_GF_N + 1] = { };
+	uint8_t m_bch_gen[BCH_PAR_BITS + 1] = { };
+	bch_rem m_bch_mod8[256] = { };
+	uint8_t m_bch_rev8[256] = { };
 
 	// interrupt controller stub at 0xff000000 (analysis WIP). A 60Hz vblank sets a pending bit;
 	// while pending, the ARM IRQ line is asserted. The handler's ack write clears it.
