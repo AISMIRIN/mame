@@ -114,15 +114,18 @@ protected:
 	// ---- NAND spare-area BCH codec ----------------------------------------
 	// The ECC engine at 0xd0800000 implements a binary BCH code over GF(2^14)
 	// (primitive polynomial x^14+x^12+x^11+x+1 = 0x5803) correcting t=16 bits
-	// per 1024-byte sector. Each codeword covers 1024 data bytes plus 4 spare
-	// user bytes, followed by 224 parity bits (28 bytes); a 2048-byte page
+	// per 1024-byte sector. Each codeword covers 1024 data bytes followed by
+	// four 0xff padding bytes, then 224 parity bits (28 bytes); a 2048-byte page
 	// holds two codewords, laid out in its 128-byte spare area as
 	// [user0(4) parity0(28) user1(4) parity1(28) 0xff*64]. Bit order is
 	// LSB-first within each byte (byte i, bit b -> coefficient of
 	// x^(codeword_bits-1-8*i-b)). Parameters were identified offline from the
 	// dump itself: every non-erased sector of the dump decodes cleanly under
 	// this code (33 sectors carry a correctable single-bit error).
-	// bch_decode corrects data (1028 bytes: sector + spare user) and parity
+	// The four bytes the padding occupies in the spare area are the FTL's own
+	// bookkeeping and are outside the code - treating them as codeword content
+	// makes the decoder revert the FTL's writes, which loses saved user data.
+	// bch_decode corrects data (1028 bytes: sector + 0xff padding) and parity
 	// (28 bytes) in place and returns the number of bits corrected, or -1 if
 	// uncorrectable. bch_encode computes the 28 parity bytes for a codeword.
 	int bch_decode(uint8_t *data, uint8_t *parity);

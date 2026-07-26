@@ -394,8 +394,14 @@ void generalplus_gpl32611_soc_state::ecc_engine_run()
 		uint8_t data[BCH_DATA_BYTES], parity[BCH_PAR_BYTES];
 		for (int i = 0; i < 0x400; i++)
 			data[i] = space.read_byte(mainbuf + s * 0x400 + i);
+		// The four spare bytes ahead of the parity are padding as far as the
+		// code is concerned, not content: they are always 0xff in the codeword.
+		// The factory image cannot tell the two readings apart - every page has
+		// them at 0xff - but the FTL writes them as its own bookkeeping, and
+		// feeding those live values in makes the decoder "correct" the
+		// bookkeeping back to whatever the parity was generated with.
 		for (int i = 0; i < 4; i++)
-			data[0x400 + i] = space.read_byte(sparebuf + s * 0x20 + i);
+			data[0x400 + i] = 0xff;
 
 		if (op == 0x01) // encode: generate parity into the spare buffer
 		{
@@ -435,10 +441,10 @@ void generalplus_gpl32611_soc_state::ecc_engine_run()
 			continue;
 
 		total += nerr;
-		for (int i = 0; i < BCH_DATA_BYTES; i++)
+		for (int i = 0; i < 0x400; i++)
 			if (data[i] != orig_data[i])
 			{
-				space.write_byte((i < 0x400) ? (mainbuf + s * 0x400 + i) : (sparebuf + s * 0x20 + i - 0x400), data[i]);
+				space.write_byte(mainbuf + s * 0x400 + i, data[i]);
 				logerror("ECCLOG corrected main=%08x s%d byte %03x: %02x -> %02x\n",
 						mainbuf, s, i, orig_data[i], data[i]);
 			}
