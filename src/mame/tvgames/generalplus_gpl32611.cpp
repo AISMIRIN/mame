@@ -670,10 +670,12 @@ uint32_t generalplus_gpl32611_soc_state::rtc_read_reg(uint32_t idx)
 	case 2:  data = m_rtc_hour; break;
 	case 3:  data = m_rtc_day & 0xff; break;        // 12-bit day counter, low byte
 	case 4:  data = (m_rtc_day >> 8) & 0x0f; break; // day counter, high nibble
-	// Everything else reads back 0xff like a freshly powered part - the boot
-	// treats other readbacks as "RTC configured" and takes an alarm path
-	// whose behaviour is not yet understood (idx 8 in particular hangs boot).
-	default: data = 0xff; break;
+	// The remaining registers are the part's battery-backed scratch: they read
+	// back what was written, and 0xff (the reset value) until something does.
+	// The app treats idx 8 reading 0x1e as "this RTC has been set up" (its
+	// check at 0x60d9c), so never reading writes back is what made it run the
+	// date/time wizard on every boot and overwrite the saved settings.
+	default: data = m_rtc_regs[idx & 0x1f]; break;
 	}
 	if (m_rtclog < 400)
 	{
@@ -686,6 +688,12 @@ uint32_t generalplus_gpl32611_soc_state::rtc_read_reg(uint32_t idx)
 
 void generalplus_gpl32611_soc_state::rtc_write_reg(uint32_t idx, uint32_t v)
 {
+	if (m_rtclog < 400)
+	{
+		logerror("RTCLOG W idx=%2u <- %3u  [%02u:%02u:%02u day=%u] (pc=%08x)\n",
+				idx, v & 0xff, m_rtc_hour, m_rtc_min, m_rtc_sec, m_rtc_day, m_maincpu->pc());
+		m_rtclog++;
+	}
 	switch (idx)
 	{
 	case 0: m_rtc_sec = v % 60; break;
@@ -694,12 +702,6 @@ void generalplus_gpl32611_soc_state::rtc_write_reg(uint32_t idx, uint32_t v)
 	case 3: m_rtc_day = (m_rtc_day & 0xf00) | (v & 0xff); break;
 	case 4: m_rtc_day = (m_rtc_day & 0x0ff) | ((v & 0x0f) << 8); break;
 	default: m_rtc_regs[idx & 0x1f] = v; break;
-	}
-	if (m_rtclog < 400)
-	{
-		logerror("RTCLOG W idx=%2u <- %3u  [%02u:%02u:%02u day=%u] (pc=%08x)\n",
-				idx, v & 0xff, m_rtc_hour, m_rtc_min, m_rtc_sec, m_rtc_day, m_maincpu->pc());
-		m_rtclog++;
 	}
 }
 
@@ -2163,6 +2165,9 @@ void generalplus_gpl32611_soc_state::machine_start()
 	// on its backup cell, and run it from a 1Hz tick from there.
 	system_time systime;
 	machine().base_datetime(systime);
+	// Reset value of the scratch registers is 0xff, as on a part that has just
+	// been powered with no backup cell.
+	std::fill(std::begin(m_rtc_regs), std::end(m_rtc_regs), 0xff);
 	m_rtc_sec = systime.local_time.second % 60;
 	m_rtc_min = systime.local_time.minute % 60;
 	m_rtc_hour = systime.local_time.hour % 24;
