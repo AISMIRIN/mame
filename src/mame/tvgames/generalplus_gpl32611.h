@@ -316,8 +316,14 @@ private:
 	// The handler acknowledges, then pushes (16 - threshold) samples while the
 	// full flag is clear, so the fifo is 16 deep and the channel asks for more
 	// once it has drained to the threshold. Draining is driven by a timer at
-	// the sample rate; the rate itself has not been pinned down yet, so it is
-	// a named constant here rather than something read out of a divider.
+	// the sample rate.
+	//
+	// The rate is not programmed through these registers - the init writes
+	// fixed bit patterns, not a divider - so it is taken from the content the
+	// firmware plays: every audio file in the resource partition carries
+	// 16000, in BGMXXA18's header, in the "SPF2ALP" DRM streams and in the
+	// "GENERALPLUS SP" sound bank alike. Where the DAC actually gets that
+	// clock from has not been traced.
 	uint32_t c00d0_r(offs_t offset, uint32_t mem_mask);
 	void c00d0_w(offs_t offset, uint32_t data, uint32_t mem_mask);
 	TIMER_CALLBACK_MEMBER(dac_tick);
@@ -331,7 +337,7 @@ private:
 	static constexpr uint32_t DAC_CTRL_RUN = 0x800;
 	static constexpr uint32_t DAC_CTRL_REQ = 0x4000;
 	static constexpr int DAC_FIFO_SIZE = 16;
-	static constexpr int DAC_SAMPLE_RATE = 32000;
+	static constexpr int DAC_SAMPLE_RATE = 16000;
 	uint32_t m_c00d0regs[0x10] = { };
 	int16_t m_dac_fifo[2][DAC_FIFO_SIZE] = { };
 	uint32_t m_dac_fifo_head[2] = { };
