@@ -332,6 +332,8 @@ private:
 	// column; each DMA advances it, so main (first 0x800) then spare (next 0x80) come out in order.
 	uint32_t m_nand_bufrow = 0;
 	uint32_t m_nand_bufptr = 0;
+	// set by PAGE PROGRAM (0x80), cleared once the transfer latches the address
+	bool m_nand_addr_pending = false;
 	int m_nandlog = 0;
 };
 

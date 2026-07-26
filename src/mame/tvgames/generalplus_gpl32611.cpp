@@ -1662,9 +1662,13 @@ void generalplus_gpl32611_soc_state::nand_command(uint8_t cmd)
 		m_nand_readbuf = { 0xe0 };
 		break;
 
-	case 0x80: // PAGE PROGRAM (1st cycle): select the page for the data transfer.
-		m_nand_bufrow = m_nandregs[0x14c / 4];
-		m_nand_bufptr = m_nandregs[0x148 / 4];
+	case 0x80: // PAGE PROGRAM (1st cycle).
+		// Unlike READ, whose address cycles precede the 0x30 confirm, a program
+		// issues 0x80 *first* and writes the address registers afterwards, so
+		// there is nothing to latch yet - doing it here would pick up whatever
+		// the previous command left behind (a preceding BLOCK ERASE row, which
+		// aimed programs at the config-header pages). Defer to the transfer.
+		m_nand_addr_pending = true;
 		break;
 
 	case 0x10: // PAGE PROGRAM (confirm): data was already committed during the DMA.
@@ -1756,6 +1760,16 @@ void generalplus_gpl32611_soc_state::nand_dma_write()
 {
 	// PAGE PROGRAM data phase: src = RAM [0x004], len = [0x008], target page/column
 	// selected by the 0x80 command. Programming can only clear bits (NAND semantics).
+	// The address cycles follow the 0x80 command, so the page is only known
+	// once the transfer is kicked off; latch it on the first DMA of a program
+	// and let the following ones walk on through the spare area.
+	if (m_nand_addr_pending)
+	{
+		m_nand_bufrow = m_nandregs[0x14c / 4];
+		m_nand_bufptr = m_nandregs[0x148 / 4];
+		m_nand_addr_pending = false;
+	}
+
 	const uint32_t src = m_nandregs[0x004 / 4];
 	const uint32_t len = m_nandregs[0x008 / 4];
 	const uint32_t dst = (m_nand_bufrow * m_nand_pagesize) + m_nand_bufptr;
@@ -1972,6 +1986,7 @@ void generalplus_gpl32611_soc_state::machine_start()
 	save_item(NAME(m_nand_readpos));
 	save_item(NAME(m_nand_bufrow));
 	save_item(NAME(m_nand_bufptr));
+	save_item(NAME(m_nand_addr_pending));
 	save_item(NAME(m_nand_data));
 
 	// the UART TX line-assembly string is log-cosmetic; drop it on load
