@@ -27,6 +27,24 @@
 
 *****************************************************************************/
 
+// The GPL32611's SPU is the same register block as the SPG2xx one widened to
+// 32-bit slots, but its ADPCM36 decoder only recognizes the end code in the
+// frame-header position - its streams legally contain 0xffff data words
+// (the aiprismaho BGM tracks carry dozens mid-stream, and their only
+// header-position 0xffff is the final word). Divergences from the SPG2xx
+// behaviour belong here, not in the shared device.
+class gpl32611_spu_device : public spg2xx_audio_device
+{
+public:
+	gpl32611_spu_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock);
+
+protected:
+	virtual bool adpcm36_end_in_header_only() const override { return true; }
+};
+
+DECLARE_DEVICE_TYPE(GPL32611_SPU, gpl32611_spu_device)
+
+
 class generalplus_gpl32611_soc_state : public driver_device, public device_nvram_interface
 {
 public:

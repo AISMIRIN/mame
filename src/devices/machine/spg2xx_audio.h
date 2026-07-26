@@ -56,6 +56,10 @@ protected:
 	uint16_t get_tone_mode(const offs_t channel) const { return (m_audio_regs[(channel << 4) | AUDIO_MODE] & AUDIO_TONE_MODE_MASK) >> AUDIO_TONE_MODE_SHIFT; }
 	virtual uint16_t get_16bit_bit(const offs_t channel) const { return (m_audio_regs[(channel << 4) | AUDIO_MODE] & AUDIO_16M_MASK) ? 1 : 0; }
 	virtual uint16_t get_adpcm_bit(const offs_t channel) const { return (m_audio_regs[(channel << 4) | AUDIO_MODE] & AUDIO_ADPCM_MASK) ? 1 : 0; }
+	// Whether the ADPCM36 end code is only recognized in the frame-header
+	// position (as on the GeneralPlus GPL32611, whose streams legally contain
+	// 0xffff data words) rather than in any fetched word.
+	virtual bool adpcm36_end_in_header_only() const { return false; }
 
 	// Audio Pan getters
 	uint16_t get_volume(const offs_t channel) const { return m_audio_regs[(channel << 4) | AUDIO_PAN_VOL] & AUDIO_VOLUME_MASK; }

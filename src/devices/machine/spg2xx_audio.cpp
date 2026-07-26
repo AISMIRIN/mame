@@ -1123,7 +1123,28 @@ bool spg2xx_audio_device::fetch_sample(const uint32_t channel)
 
 	if (get_adpcm36_bit(channel) && tone_mode != 0 && m_adpcm36_state[channel].m_remaining == 0)
 	{
-		m_adpcm36_state[channel].m_header = read_space(get_wave_addr(channel));
+		const uint16_t header = read_space(get_wave_addr(channel));
+		if (header == 0xffff && adpcm36_end_in_header_only())
+		{
+			// ADPCM36 data is framed (header word + 8 data words), and on
+			// parts flagging this the end code is only valid in the header
+			// position: 0xffff is a legal data word, so the inline data-word
+			// check below is skipped and the end is recognized here instead.
+			if (tone_mode == AUDIO_TONE_MODE_HW_ONESHOT)
+			{
+				LOGMASKED(LOG_SAMPLES, "ADPCM36 stopped after %d samples\n", m_sample_count[channel]);
+				m_sample_count[channel] = 0;
+				m_audio_ctrl_regs[AUDIO_CHANNEL_STOP] |= (1 << channel);
+				stop_channel(channel);
+				return false;
+			}
+			LOGMASKED(LOG_SAMPLES, "ADPCM36 looping after %d samples\n", m_sample_count[channel]);
+			m_sample_count[channel] = 0;
+			loop_channel(channel);
+			memset(m_adpcm36_state + channel, 0, sizeof(adpcm36_state));
+			return true;
+		}
+		m_adpcm36_state[channel].m_header = header;
 		m_adpcm36_state[channel].m_remaining = 8;
 		inc_wave_addr(channel);
 	}
@@ -1155,7 +1176,7 @@ bool spg2xx_audio_device::fetch_sample(const uint32_t channel)
 	if (get_adpcm_bit(channel) || get_adpcm36_bit(channel))
 	{
 		// ADPCM mode
-		if (tone_mode != 0 && raw_sample == 0xffff)
+		if (tone_mode != 0 && raw_sample == 0xffff && !(get_adpcm36_bit(channel) && adpcm36_end_in_header_only()))
 		{
 			if (tone_mode == AUDIO_TONE_MODE_HW_ONESHOT)
 			{

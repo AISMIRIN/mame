@@ -8,6 +8,14 @@
 #include "generalplus_gpl32611.h"
 
 
+DEFINE_DEVICE_TYPE(GPL32611_SPU, gpl32611_spu_device, "gpl32611_spu", "GeneralPlus GPL32611 SPU")
+
+gpl32611_spu_device::gpl32611_spu_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock) :
+	spg2xx_audio_device(mconfig, GPL32611_SPU, tag, owner, clock)
+{
+}
+
+
 
 uint32_t generalplus_gpl32611_soc_state::unk_d000003c_r(offs_t offset, uint32_t mem_mask)
 {
@@ -944,21 +952,22 @@ uint16_t generalplus_gpl32611_soc_state::spu_space_r(offs_t offset)
 uint32_t generalplus_gpl32611_soc_state::d0400_r(offs_t offset, uint32_t mem_mask)
 {
 	const uint32_t reg = offset * 4;
+	uint32_t data = 0;
 
 	if (reg >= 0x1800 && reg < 0x2000)
 	{
 		const uint32_t i = reg - 0x1800;
-		return m_spu->audio_phase_r(((i / 0x40) << 4) | ((i % 0x40) / 4));
+		data = m_spu->audio_phase_r(((i / 0x40) << 4) | ((i % 0x40) / 4));
 	}
-	if (reg >= 0x1000 && reg < 0x1800)
+	else if (reg >= 0x1000 && reg < 0x1800)
 	{
 		const uint32_t i = reg - 0x1000;
-		return m_spu->audio_r(((i / 0x40) << 4) | ((i % 0x40) / 4));
+		data = m_spu->audio_r(((i / 0x40) << 4) | ((i % 0x40) / 4));
 	}
-	if (reg >= 0x0e00 && reg < 0x0f00)
-		return m_spu->audio_ctrl_r((reg - 0x0e00) / 4);
+	else if (reg >= 0x0e00 && reg < 0x0f00)
+		data = m_spu->audio_ctrl_r((reg - 0x0e00) / 4);
 
-	return 0;
+	return data;
 }
 
 void generalplus_gpl32611_soc_state::d0400_w(offs_t offset, uint32_t data, uint32_t mem_mask)

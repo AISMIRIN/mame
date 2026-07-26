@@ -369,7 +369,7 @@ void aiprismaho_state::aiprismaho(machine_config &config)
 	// register (see the SPU notes in the SoC header), so borrowing it gives
 	// working ADPCM playback while the hardware is still being explored. A
 	// GPL32611 driver has to grow its own device for this before submission.
-	SPG2XX_AUDIO(config, m_spu, DERIVED_CLOCK(1, 1));
+	GPL32611_SPU(config, m_spu, DERIVED_CLOCK(1, 1));
 	m_spu->space_read_callback().set(FUNC(aiprismaho_state::spu_space_r));
 	m_spu->add_route(0, "speaker", 1.0, 0);
 	m_spu->add_route(1, "speaker", 1.0, 1);
