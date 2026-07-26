@@ -1539,7 +1539,17 @@ void generalplus_gpl32611_soc_state::nand_command(uint8_t cmd)
 
 	case 0xd0: // BLOCK ERASE (confirm): row = page number, 64 pages per block.
 	{
-		const uint32_t page = m_nandregs[0x14c / 4] & ~63u;
+		// +0x148/+0x14c are an address-cycle pair rather than fixed column/row
+		// registers: READ and PAGE PROGRAM issue two column cycles followed by
+		// three row cycles, so the column lands in +0x148 and the row in +0x14c,
+		// but BLOCK ERASE has no column phase and its three row cycles start in
+		// +0x148 - the row is therefore split as (+0x14c << 16) | +0x148.
+		// Confirmed by the erase addresses this yields: all are 64-page aligned
+		// and fall in the same two block ranges the FTL programs (blocks
+		// ~509-549 and ~1025-1079), which the old "+0x14c is always the row"
+		// reading did not - it always resolved to block 0.
+		const uint32_t row = ((m_nandregs[0x14c / 4] & 0xff) << 16) | (m_nandregs[0x148 / 4] & 0xffff);
+		const uint32_t page = row & ~63u;
 		const uint32_t start = page * m_nand_pagesize;
 		const uint32_t len = 64 * m_nand_pagesize;
 		if (start + len <= m_nand_data.size())
