@@ -319,7 +319,27 @@ private:
 	// needs the loop-and-interrupt path rather than just end-code detection.
 	uint32_t d0400_r(offs_t offset, uint32_t mem_mask);
 	void d0400_w(offs_t offset, uint32_t data, uint32_t mem_mask);
+	TIMER_CALLBACK_MEMBER(spu_tick);
+	void spu_start_channel(int ch);
+	void spu_stop_channel(int ch);
+	bool spu_advance_word(int ch);
+	uint32_t spu_running_mask(int first) const;
+	static constexpr int SPU_FRAME_RATE = 281250;                            // guide 29.11.4
+	static constexpr int SPU_TICK_RATE = 1125;                               // 250 frames per tick
+	static constexpr int SPU_FRAMES_PER_TICK = SPU_FRAME_RATE / SPU_TICK_RATE;
+	static constexpr uint32_t SPU_PHASE_ONE = 1 << 19;
+	// A channel that never meets its end code would keep the firmware waiting
+	// forever, so give up on one that has run far longer than any sample the
+	// app plays and say so, rather than hanging.
+	static constexpr uint32_t SPU_MAX_WORDS = 4 * 1024 * 1024;
 	uint32_t m_spuregs[0x800] = { };
+	uint32_t m_spu_addr[32] = { };       // in 16-bit words, as the registers hold it
+	uint32_t m_spu_phase_acc[32] = { };
+	uint32_t m_spu_words[32] = { };      // words consumed, for the runaway check
+	uint8_t m_spu_nibble[32] = { };      // 4-bit ADPCM position within the word
+	bool m_spu_playing[32] = { };
+	emu_timer *m_spu_timer = nullptr;
+	int m_spulog = 0;
 
 	// Audio DAC at 0xc00d0000: two channels 0x20 apart, each with a 16-entry
 	// sample fifo. Reversed from the firmware's init (0x2eb24 / 0x2eb84) and
