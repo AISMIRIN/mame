@@ -300,6 +300,50 @@ private:
 	bool m_adc_armed = false;
 	int m_c00c0log = 0;
 
+	// Audio DAC at 0xc00d0000: two channels 0x20 apart, each with a 16-entry
+	// sample fifo. Reversed from the firmware's init (0x2eb24 / 0x2eb84) and
+	// its fifo-refill handlers (0x2e904, 0x2e9d0):
+	//
+	//   +0x00  control / status. bit15 = interrupt status, written back as 1
+	//          to acknowledge; bit14 is cleared by the handler when the source
+	//          buffer runs out; bits 11-10 enable the channel.
+	//   +0x04  fifo write port, signed 16-bit samples (the firmware feeds it
+	//          either one sample at a time from the handler or in bulk over
+	//          system DMA channel 0, 0x800 samples at a time).
+	//   +0x08  bit15 = fifo full, bits 7:4 = refill threshold (set to 8).
+	//
+	// The handler acknowledges, then pushes (16 - threshold) samples while the
+	// full flag is clear, so the fifo is 16 deep and the channel asks for more
+	// once it has drained to the threshold. Draining is driven by a timer at
+	// the sample rate; the rate itself has not been pinned down yet, so it is
+	// a named constant here rather than something read out of a divider.
+	uint32_t c00d0_r(offs_t offset, uint32_t mem_mask);
+	void c00d0_w(offs_t offset, uint32_t data, uint32_t mem_mask);
+	TIMER_CALLBACK_MEMBER(dac_tick);
+	void dac_update_irq(int ch);
+	// bit11 gates playback: the firmware runs a channel as 0x3800 and parks it
+	// as 0x3000. bit14 is the "fifo wants data" request: it is raised when a
+	// running channel drains to the threshold, and the refill handler clears
+	// it once its source buffer is exhausted, which is how the firmware says
+	// "stop asking" - without honouring that the channel would interrupt at
+	// the sample rate forever with nothing to play.
+	static constexpr uint32_t DAC_CTRL_RUN = 0x800;
+	static constexpr uint32_t DAC_CTRL_REQ = 0x4000;
+	static constexpr int DAC_FIFO_SIZE = 16;
+	static constexpr int DAC_SAMPLE_RATE = 32000;
+	uint32_t m_c00d0regs[0x10] = { };
+	int16_t m_dac_fifo[2][DAC_FIFO_SIZE] = { };
+	uint32_t m_dac_fifo_head[2] = { };
+	uint32_t m_dac_fifo_count[2] = { };
+	int16_t m_dac_last[2] = { };
+	uint32_t m_dac_pushed[2] = { };
+	uint32_t m_dac_drained[2] = { };
+	uint32_t m_dac_dropped[2] = { };
+	uint32_t m_dac_starved[2] = { };
+	uint32_t m_dac_ticks = 0;
+	emu_timer *m_dac_timer = nullptr;
+	int m_c00d0log = 0;
+
 	// UART at 0xc0060000. +0x00 = data (write = TX byte, read = RX byte),
 	// +0x10 = status: bit15 (0x8000) = RX data pending, bit4 (0x10) = RX fifo
 	// empty. The event-14 handler (0x3cd7c) drains RX into the shell's ring

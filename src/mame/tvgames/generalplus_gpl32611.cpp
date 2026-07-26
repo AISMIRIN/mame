@@ -880,6 +880,136 @@ void generalplus_gpl32611_soc_state::c00c0_w(offs_t offset, uint32_t data, uint3
 		m_adc_armed = true;
 }
 
+
+/*****************************************************************************
+    Audio DAC at 0xc00d0000 - see the header for the reversed register layout.
+*****************************************************************************/
+
+// Raise the channel's interrupt (and the event the firmware handler is bound
+// to) while the fifo has drained to the refill threshold.
+void generalplus_gpl32611_soc_state::dac_update_irq(int ch)
+{
+	const uint32_t ctrl = ch * 8;         // +0x00 / +0x20 as word indices
+	const uint32_t stat = ctrl + 2;       // +0x08 / +0x28
+
+	if ((m_c00d0regs[ctrl] & (DAC_CTRL_RUN | DAC_CTRL_REQ)) != (DAC_CTRL_RUN | DAC_CTRL_REQ))
+		return;
+	if (m_c00d0regs[ctrl] & 0x8000)       // interrupt already pending
+		return;
+
+	const uint32_t threshold = (m_c00d0regs[stat] >> 4) & 0x0f;
+	if (m_dac_fifo_count[ch] > threshold)
+		return;
+
+	m_c00d0regs[ctrl] |= 0x8000;
+	// The +0x00 channel is bound to event 31 and the +0x20 channel to event 30
+	// (the handler registered for 0x1e at 0x2ec30 acknowledges +0x20).
+	post_event(ch ? 30 : 31);
+}
+
+TIMER_CALLBACK_MEMBER(generalplus_gpl32611_soc_state::dac_tick)
+{
+	for (int ch = 0; ch < 2; ch++)
+	{
+		if (!(m_c00d0regs[ch * 8] & DAC_CTRL_RUN))
+			continue;
+		if (m_dac_fifo_count[ch])
+		{
+			m_dac_last[ch] = m_dac_fifo[ch][m_dac_fifo_head[ch]];
+			m_dac_fifo_head[ch] = (m_dac_fifo_head[ch] + 1) % DAC_FIFO_SIZE;
+			m_dac_fifo_count[ch]--;
+			m_dac_drained[ch]++;
+		}
+		else
+		{
+			m_dac_starved[ch]++;
+		}
+		dac_update_irq(ch);
+	}
+
+	// once a second, a one-line summary of how well the firmware is keeping the
+	// fifos fed (temporary: for pinning down the sample rate)
+	if (++m_dac_ticks >= DAC_SAMPLE_RATE && m_c00d0log < 300)
+	{
+		m_dac_ticks = 0;
+		m_c00d0log++;
+		logerror("DACSTAT ch0 push=%u drain=%u drop=%u starve=%u ctrl=%04x | ch1 push=%u drain=%u drop=%u starve=%u ctrl=%04x\n",
+				m_dac_pushed[0], m_dac_drained[0], m_dac_dropped[0], m_dac_starved[0], m_c00d0regs[0] & 0xffff,
+				m_dac_pushed[1], m_dac_drained[1], m_dac_dropped[1], m_dac_starved[1], m_c00d0regs[8] & 0xffff);
+		for (int c = 0; c < 2; c++)
+			m_dac_pushed[c] = m_dac_drained[c] = m_dac_dropped[c] = m_dac_starved[c] = 0;
+	}
+}
+
+uint32_t generalplus_gpl32611_soc_state::c00d0_r(offs_t offset, uint32_t mem_mask)
+{
+	const uint32_t reg = offset * 4;
+	const int ch = (reg & 0x20) ? 1 : 0;
+	uint32_t data = m_c00d0regs[offset & 0x0f];
+
+	if ((reg & 0x1f) == 0x08) // status: report the fifo-full flag live
+	{
+		data &= ~0x8000;
+		if (m_dac_fifo_count[ch] >= DAC_FIFO_SIZE)
+			data |= 0x8000;
+	}
+
+	if (m_c00d0log < 200)
+	{
+		logerror("C00D0LOG R %08x -> %08x (pc=%08x)\n", 0xc00d0000 + reg, data, m_maincpu->pc());
+		m_c00d0log++;
+	}
+	return data;
+}
+
+void generalplus_gpl32611_soc_state::c00d0_w(offs_t offset, uint32_t data, uint32_t mem_mask)
+{
+	const uint32_t reg = offset * 4;
+	const int ch = (reg & 0x20) ? 1 : 0;
+
+	if ((reg & 0x1f) == 0x04) // fifo write port: signed 16-bit sample
+	{
+		if (m_dac_fifo_count[ch] < DAC_FIFO_SIZE)
+		{
+			const uint32_t tail = (m_dac_fifo_head[ch] + m_dac_fifo_count[ch]) % DAC_FIFO_SIZE;
+			m_dac_fifo[ch][tail] = int16_t(data & 0xffff);
+			m_dac_fifo_count[ch]++;
+			m_dac_pushed[ch]++;
+		}
+		else
+		{
+			m_dac_dropped[ch]++;
+		}
+		// A full fifo silently drops the sample, as the hardware would; the
+		// firmware checks the full flag before every push.
+		return;
+	}
+
+	if ((reg & 0x1f) == 0x00)
+	{
+		// bit15 is the interrupt status: writing 1 acknowledges it, writing 0
+		// leaves it alone. Every other bit is plain control state.
+		const uint32_t old = m_c00d0regs[offset & 0x0f];
+		const uint32_t pending = (data & 0x8000) ? 0 : (old & 0x8000);
+		uint32_t v = (data & ~0x8000u) | pending;
+		// A channel going from parked to running re-arms the data request that
+		// the refill handler clears when it runs out of source samples.
+		if ((data & DAC_CTRL_RUN) && !(old & DAC_CTRL_RUN))
+			v |= DAC_CTRL_REQ;
+		m_c00d0regs[offset & 0x0f] = v;
+	}
+	else
+	{
+		m_c00d0regs[offset & 0x0f] = data;
+	}
+
+	if (m_c00d0log < 200)
+	{
+		logerror("C00D0LOG W %08x =  %08x (pc=%08x)\n", 0xc00d0000 + reg, data, m_maincpu->pc());
+		m_c00d0log++;
+	}
+}
+
 void generalplus_gpl32611_soc_state::adc_convert()
 {
 	if (!m_adc_armed)
@@ -1839,6 +1969,9 @@ void generalplus_gpl32611_soc_state::arm_map(address_map &map)
 	// ADC / touch controller (event 29 = conversion complete, handler 0x2dc40).
 	map(0xc00c0000, 0xc00c00ff).rw(FUNC(generalplus_gpl32611_soc_state::c00c0_r), FUNC(generalplus_gpl32611_soc_state::c00c0_w));
 
+	// Audio DAC, two channels 0x20 apart (events 30/31 = fifo refill).
+	map(0xc00d0000, 0xc00d003f).rw(FUNC(generalplus_gpl32611_soc_state::c00d0_r), FUNC(generalplus_gpl32611_soc_state::c00d0_w));
+
 	// RTOS-tick timer block: the event-25 handler (0x3bcb4) does a read-modify-write ack
 	// (|= 0x8000) here before calling the RTOS tick; plain RAM is enough for that.
 	map(0xc0020000, 0xc00200ff).rw(FUNC(generalplus_gpl32611_soc_state::c0020_r), FUNC(generalplus_gpl32611_soc_state::c0020_w));
@@ -1940,6 +2073,10 @@ void generalplus_gpl32611_soc_state::machine_start()
 	m_c0030_timer = timer_alloc(FUNC(generalplus_gpl32611_soc_state::c0030_tick), this);
 	m_c0030_timer->adjust(attotime::from_hz(1000), 0, attotime::from_hz(1000));
 
+	// Sample clock for the c00d0000 audio DAC fifos
+	m_dac_timer = timer_alloc(FUNC(generalplus_gpl32611_soc_state::dac_tick), this);
+	m_dac_timer->adjust(attotime::from_hz(DAC_SAMPLE_RATE), 0, attotime::from_hz(DAC_SAMPLE_RATE));
+
 	// 1kHz tick for the c0040000 OS millisecond timer
 	m_c0040_timer = timer_alloc(FUNC(generalplus_gpl32611_soc_state::c0040_tick), this);
 	m_c0040_timer->adjust(attotime::from_hz(1000), 0, attotime::from_hz(1000));
@@ -1976,6 +2113,11 @@ void generalplus_gpl32611_soc_state::machine_start()
 	save_item(NAME(m_ppu_cmap));
 	save_item(NAME(m_c00c0regs));
 	save_item(NAME(m_adc_armed));
+	save_item(NAME(m_c00d0regs));
+	save_item(NAME(m_dac_fifo));
+	save_item(NAME(m_dac_fifo_head));
+	save_item(NAME(m_dac_fifo_count));
+	save_item(NAME(m_dac_last));
 	save_item(NAME(m_uart_txline_lastlen));
 	save_item(NAME(m_uart_rx));
 	save_item(NAME(m_uart_rx_head));
