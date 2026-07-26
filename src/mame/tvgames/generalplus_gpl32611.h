@@ -26,11 +26,12 @@
 
 *****************************************************************************/
 
-class generalplus_gpl32611_soc_state : public driver_device
+class generalplus_gpl32611_soc_state : public driver_device, public device_nvram_interface
 {
 public:
 	generalplus_gpl32611_soc_state(const machine_config &mconfig, device_type type, const char *tag) :
 		driver_device(mconfig, type, tag),
+		device_nvram_interface(mconfig, *this),
 		m_maincpu(*this, "maincpu"),
 		m_screen(*this, "screen")
 	{ }
@@ -38,6 +39,25 @@ public:
 protected:
 	virtual void machine_start() override ATTR_COLD;
 	virtual void machine_reset() override ATTR_COLD;
+
+	// ---- NVRAM: persist the pages the firmware's FTL has written ----------
+	// The NAND is served from a writable copy of the "nand" ROM region, so the
+	// only state worth keeping between sessions is the set of pages that now
+	// differ from that region. The file therefore stores whole physical pages
+	// (main + spare, m_nand_pagesize bytes each) keyed by page index:
+	//
+	//   "GP11NVR1"  magic, 8 bytes
+	//   u32 le      page size in bytes (must match m_nand_pagesize)
+	//   u32 le      number of page records that follow
+	//   records:    u32 le page index, then page-size bytes of data
+	//
+	// Storing whole pages keeps the file self-describing and lets the FTL's
+	// spare-area bookkeeping (bad-block marks, ECC parity, generation counts)
+	// ride along with the data it belongs to. A boot writes on the order of
+	// 400 pages, so the file stays under a megabyte.
+	virtual void nvram_default() override;
+	virtual bool nvram_read(util::read_stream &file) override;
+	virtual bool nvram_write(util::write_stream &file) override;
 
 	void arm_map(address_map &map) ATTR_COLD;
 
@@ -192,8 +212,13 @@ private:
 	uint32_t m_c0090regs[0x40] = { };
 	int m_c0090log = 0;
 	uint8_t m_rtc_regs[32] = { };
-	int64_t m_rtc_base = 10 * 3600 + 30 * 60; // clock seconds at power-on
-	uint32_t m_rtc_day = 200;
+	// Seconds-since-midnight and day counter at power-on, seeded from the host
+	// clock in machine_start(). The day counter is the part's own 12-bit
+	// free-running day count with no defined epoch, so it is seeded with the
+	// host's day-of-year; the firmware derives its displayed date from its own
+	// stored settings rather than from this counter.
+	int64_t m_rtc_base = 0;
+	uint32_t m_rtc_day = 0;
 	uint32_t rtc_read_reg(uint32_t idx);
 	void rtc_write_reg(uint32_t idx, uint32_t v);
 

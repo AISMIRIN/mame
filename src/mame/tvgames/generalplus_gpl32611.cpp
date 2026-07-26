@@ -15,6 +15,113 @@ uint32_t generalplus_gpl32611_soc_state::unk_d000003c_r(offs_t offset, uint32_t 
 
 
 /*****************************************************************************
+    NVRAM: the pages the firmware's FTL has programmed since power-on. See the
+    header for the file layout.
+*****************************************************************************/
+
+static constexpr char NVRAM_MAGIC[8] = { 'G', 'P', '1', '1', 'N', 'V', 'R', '1' };
+
+void generalplus_gpl32611_soc_state::nvram_default()
+{
+	// Nothing to do: machine_start() already loaded m_nand_data from the ROM
+	// region, which is exactly the factory state.
+}
+
+bool generalplus_gpl32611_soc_state::nvram_read(util::read_stream &file)
+{
+	uint8_t header[16];
+	auto const [err, actual] = read(file, header, sizeof(header));
+	if (err || actual != sizeof(header))
+		return false;
+	if (memcmp(header, NVRAM_MAGIC, sizeof(NVRAM_MAGIC)))
+	{
+		logerror("nvram_read: bad magic, ignoring saved NAND pages\n");
+		return false;
+	}
+
+	const uint32_t pagesize = header[8] | (header[9] << 8) | (header[10] << 16) | (header[11] << 24);
+	const uint32_t pagecount = header[12] | (header[13] << 8) | (header[14] << 16) | (header[15] << 24);
+	if (pagesize != m_nand_pagesize)
+	{
+		logerror("nvram_read: page size %u does not match this machine's %u, ignoring saved NAND pages\n",
+				pagesize, m_nand_pagesize);
+		return false;
+	}
+
+	const uint32_t maxpage = m_nand_data.size() / m_nand_pagesize;
+	std::vector<uint8_t> page(pagesize);
+	for (uint32_t i = 0; i < pagecount; i++)
+	{
+		uint8_t idxbuf[4];
+		auto const [ierr, iact] = read(file, idxbuf, sizeof(idxbuf));
+		if (ierr || iact != sizeof(idxbuf))
+		{
+			logerror("nvram_read: truncated after %u of %u pages\n", i, pagecount);
+			return false;
+		}
+		const uint32_t idx = idxbuf[0] | (idxbuf[1] << 8) | (idxbuf[2] << 16) | (idxbuf[3] << 24);
+
+		auto const [derr, dact] = read(file, &page[0], pagesize);
+		if (derr || dact != pagesize)
+		{
+			logerror("nvram_read: truncated in page %u data\n", idx);
+			return false;
+		}
+		if (idx >= maxpage)
+		{
+			logerror("nvram_read: page %u out of range (max %u), ignoring saved NAND pages\n", idx, maxpage);
+			return false;
+		}
+		std::copy(page.begin(), page.end(), m_nand_data.begin() + (uint64_t(idx) * pagesize));
+	}
+
+	logerror("nvram_read: restored %u NAND pages\n", pagecount);
+	return true;
+}
+
+bool generalplus_gpl32611_soc_state::nvram_write(util::write_stream &file)
+{
+	// Everything that differs from the factory image is what the FTL wrote.
+	uint8_t const *const pristine = memregion("nand")->base();
+	const uint32_t pagesize = m_nand_pagesize;
+	const uint32_t maxpage = m_nand_data.size() / pagesize;
+
+	std::vector<uint32_t> dirty;
+	for (uint32_t p = 0; p < maxpage; p++)
+	{
+		const uint64_t off = uint64_t(p) * pagesize;
+		if (memcmp(&m_nand_data[off], pristine + off, pagesize))
+			dirty.push_back(p);
+	}
+
+	uint8_t header[16];
+	memcpy(header, NVRAM_MAGIC, sizeof(NVRAM_MAGIC));
+	const uint32_t count = dirty.size();
+	for (int i = 0; i < 4; i++)
+	{
+		header[8 + i] = (pagesize >> (i * 8)) & 0xff;
+		header[12 + i] = (count >> (i * 8)) & 0xff;
+	}
+	if (std::get<0>(write(file, header, sizeof(header))))
+		return false;
+
+	for (uint32_t p : dirty)
+	{
+		uint8_t idxbuf[4];
+		for (int i = 0; i < 4; i++)
+			idxbuf[i] = (p >> (i * 8)) & 0xff;
+		if (std::get<0>(write(file, idxbuf, sizeof(idxbuf))))
+			return false;
+		if (std::get<0>(write(file, &m_nand_data[uint64_t(p) * pagesize], pagesize)))
+			return false;
+	}
+
+	logerror("nvram_write: stored %u modified NAND pages\n", count);
+	return true;
+}
+
+
+/*****************************************************************************
     NAND spare-area BCH codec (see the header for the code parameters and
     how they were identified from the dump).
 *****************************************************************************/
@@ -1777,6 +1884,15 @@ void generalplus_gpl32611_soc_state::machine_start()
 
 	// BCH codec tables for the ECC engine (deterministic, not saved)
 	bch_init();
+
+	// Seed the RTC from the host clock, like a part that has been keeping time
+	// on its backup cell. Only the time of day is meaningful to the firmware;
+	// the 12-bit day counter has no epoch we can anchor, so it gets the host's
+	// day-of-year purely so it advances in step with the host date.
+	system_time systime;
+	machine().base_datetime(systime);
+	m_rtc_base = (systime.local_time.hour * 3600) + (systime.local_time.minute * 60) + systime.local_time.second;
+	m_rtc_day = systime.local_time.day & 0xfff;
 
 	// 1kHz tick for the c0030000 frame-pacing timer block
 	m_c0030_timer = timer_alloc(FUNC(generalplus_gpl32611_soc_state::c0030_tick), this);
