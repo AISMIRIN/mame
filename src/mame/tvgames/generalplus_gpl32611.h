@@ -188,6 +188,7 @@ private:
 	uint32_t d0300_r(offs_t offset, uint32_t mem_mask);
 	void d0300_w(offs_t offset, uint32_t data, uint32_t mem_mask);
 	void dma_transfer(int ch);
+	static bool dma_dst_dac_channel(uint32_t dst, int &dacch);
 	uint32_t m_d0300regs[0x80] = { };
 	uint32_t m_d0300_irqstat = 0;
 
@@ -336,6 +337,16 @@ private:
 	uint32_t m_dac_fifo_head[2] = { };
 	uint32_t m_dac_fifo_count[2] = { };
 	int16_t m_dac_last[2] = { };
+	// A block handed over by system DMA. The firmware fires one of these and
+	// immediately reuses the DMA channel for something else, so the hardware
+	// cannot be pushing it through the 16-entry refill fifo a sample at a
+	// time - it takes the whole block. Model that as a separate playback
+	// buffer the channel drains from; the fifo above stays the path the
+	// interrupt-driven refill handler uses. (0x800 samples at the current
+	// rate is 64ms, a plausible double-buffer, but the real depth and whether
+	// the DAC instead fetches from memory itself are not established.)
+	std::vector<int16_t> m_dac_dma_buf[2];
+	uint32_t m_dac_dma_pos[2] = { };
 	uint32_t m_dac_pushed[2] = { };
 	uint32_t m_dac_drained[2] = { };
 	uint32_t m_dac_dropped[2] = { };

@@ -913,7 +913,17 @@ TIMER_CALLBACK_MEMBER(generalplus_gpl32611_soc_state::dac_tick)
 	{
 		if (!(m_c00d0regs[ch * 8] & DAC_CTRL_RUN))
 			continue;
-		if (m_dac_fifo_count[ch])
+		if (m_dac_dma_pos[ch] < m_dac_dma_buf[ch].size())
+		{
+			m_dac_last[ch] = m_dac_dma_buf[ch][m_dac_dma_pos[ch]++];
+			m_dac_drained[ch]++;
+			if (m_dac_dma_pos[ch] == m_dac_dma_buf[ch].size())
+			{
+				m_dac_dma_buf[ch].clear();
+				m_dac_dma_pos[ch] = 0;
+			}
+		}
+		else if (m_dac_fifo_count[ch])
 		{
 			m_dac_last[ch] = m_dac_fifo[ch][m_dac_fifo_head[ch]];
 			m_dac_fifo_head[ch] = (m_dac_fifo_head[ch] + 1) % DAC_FIFO_SIZE;
@@ -1681,6 +1691,14 @@ void generalplus_gpl32611_soc_state::d0300_w(offs_t offset, uint32_t data, uint3
 		dma_transfer(reg >> 6);
 }
 
+// Which audio DAC channel, if any, a destination address feeds.
+bool generalplus_gpl32611_soc_state::dma_dst_dac_channel(uint32_t dst, int &dacch)
+{
+	if (dst == 0xc00d0004) { dacch = 0; return true; }
+	if (dst == 0xc00d0024) { dacch = 1; return true; }
+	return false;
+}
+
 void generalplus_gpl32611_soc_state::dma_transfer(int ch)
 {
 	address_space &space = m_maincpu->space(AS_PROGRAM);
@@ -1697,6 +1715,26 @@ void generalplus_gpl32611_soc_state::dma_transfer(int ch)
 
 	logerror("DMALOG ch%d ctrl=%08x src=%08x dst=%08x count=%08x (pc=%08x)\n",
 			ch, ctrl, src, dst, count, m_maincpu->pc());
+
+	int dacch;
+	if (dma_dst_dac_channel(dst, dacch))
+	{
+		// Hand the whole block to the audio channel rather than squeezing it
+		// through the refill fifo, which would drop all but the first 16
+		// samples. See the buffer's declaration for why this is a block.
+		std::vector<int16_t> &buf = m_dac_dma_buf[dacch];
+		buf.erase(buf.begin(), buf.begin() + m_dac_dma_pos[dacch]);
+		m_dac_dma_pos[dacch] = 0;
+		buf.reserve(buf.size() + count);
+		for (uint32_t i = 0; i < count; i++)
+		{
+			buf.push_back(int16_t(space.read_word(src)));
+			if (!src_hold) src += 2;
+		}
+		m_d0300_irqstat |= 1 << ch;
+		post_event(24);
+		return;
+	}
 
 	for (uint32_t i = 0; i < count; i++)
 	{
@@ -2093,6 +2131,9 @@ void generalplus_gpl32611_soc_state::machine_start()
 	save_item(NAME(m_d0100_fifo_count));
 	save_item(NAME(m_d0300regs));
 	save_item(NAME(m_d0300_irqstat));
+	save_item(NAME(m_dac_dma_buf[0]));
+	save_item(NAME(m_dac_dma_buf[1]));
+	save_item(NAME(m_dac_dma_pos));
 	save_item(NAME(m_c0020regs));
 	save_item(NAME(m_c0000regs));
 	save_item(NAME(m_c0090regs));
