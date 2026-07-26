@@ -883,145 +883,54 @@ void generalplus_gpl32611_soc_state::c00c0_w(offs_t offset, uint32_t data, uint3
 
 
 /*****************************************************************************
-    SPU at 0xd0400000 - register file only, see the header.
+    SPU at 0xd0400000 - forwarded to spg2xx_audio_device. See the header: this
+    is analysis scaffolding, not something to submit upstream.
 *****************************************************************************/
 
-uint32_t generalplus_gpl32611_soc_state::spu_running_mask(int first) const
+// The device asks for tone-color data by word address, which is how the wave
+// and loop address registers hold it.
+uint16_t generalplus_gpl32611_soc_state::spu_space_r(offs_t offset)
 {
-	uint32_t mask = 0;
-	for (int i = 0; i < 16; i++)
-		if (m_spu_playing[first + i])
-			mask |= 1u << i;
-	return mask;
-}
-
-void generalplus_gpl32611_soc_state::spu_start_channel(int ch)
-{
-	const uint32_t a = (0x1000 + ch * 0x40) / 4;
-	const uint32_t p = (0x1800 + ch * 0x40) / 4;
-	const uint32_t phase = ((m_spuregs[p] & 7) << 16) | (m_spuregs[p + 4] & 0xffff);
-
-	// A channel parked with no phase never advances; the firmware sets them up
-	// that way to silence them, and calling one "playing" would leave it
-	// polling channel status forever.
-	if (!phase)
-		return;
-
-	m_spu_addr[ch] = (m_spuregs[a] & 0xffff) | ((m_spuregs[a + 1] & 0x3f) << 16)
-			| ((m_spuregs[a + 0x38 / 4] & 0x3f) << 22);
-	m_spu_phase_acc[ch] = 0;
-	m_spu_words[ch] = 0;
-	m_spu_nibble[ch] = 0;
-	m_spu_playing[ch] = true;
-}
-
-void generalplus_gpl32611_soc_state::spu_stop_channel(int ch)
-{
-	const uint32_t sel = (ch < 16) ? 0 : 0x80;
-	const uint32_t bit = 1u << (ch & 15);
-
-	m_spu_playing[ch] = false;
-	m_spuregs[(0x0e00 + sel) / 4] &= ~bit;    // CH_EN: the hardware clears it
-	m_spuregs[(0x0e2c + sel) / 4] |= bit;     // CH_STOP_STATUS
-	if (m_spuregs[(0x0e08 + sel) / 4] & bit)  // CH_FIQ_EN
-		m_spuregs[(0x0e0c + sel) / 4] |= bit; // CH_FIQ_STATUS
-}
-
-// Step one 16-bit word of tone-color data. Returns false once the channel has
-// stopped. The end code is 0xffff for 16-bit data; ToneMode (mode bits 13:12)
-// says whether meeting it ends the channel or restarts it from the loop
-// address (guide 29.11.1).
-bool generalplus_gpl32611_soc_state::spu_advance_word(int ch)
-{
-	const uint32_t a = (0x1000 + ch * 0x40) / 4;
-	const uint32_t mode = m_spuregs[a + 1] & 0xffff;
-
-	if (++m_spu_words[ch] > SPU_MAX_WORDS)
-	{
-		logerror("SPULOG ch%d ran past %u words without an end code, stopping\n", ch, SPU_MAX_WORDS);
-		spu_stop_channel(ch);
-		return false;
-	}
-
-	m_spu_addr[ch]++;
-	const uint16_t word = m_maincpu->space(AS_PROGRAM).read_word(m_spu_addr[ch] * 2);
-	if (word != 0xffff)
-		return true;
-
-	const int tonemode = (mode >> 12) & 3;
-	if (tonemode == 2 || tonemode == 3) // auto-repeat: restart from the loop address
-	{
-		m_spu_addr[ch] = (m_spuregs[a + 2] & 0xffff) | (((mode >> 6) & 0x3f) << 16)
-				| (((m_spuregs[a + 0x38 / 4] >> 6) & 0x3f) << 22);
-		m_spu_nibble[ch] = 0;
-		return true;
-	}
-
-	spu_stop_channel(ch);   // auto-end
-	return false;
-}
-
-TIMER_CALLBACK_MEMBER(generalplus_gpl32611_soc_state::spu_tick)
-{
-	for (int ch = 0; ch < 32; ch++)
-	{
-		if (!m_spu_playing[ch])
-			continue;
-
-		const uint32_t a = (0x1000 + ch * 0x40) / 4;
-		const uint32_t p = (0x1800 + ch * 0x40) / 4;
-		const uint32_t phase = ((m_spuregs[p] & 7) << 16) | (m_spuregs[p + 4] & 0xffff);
-		const bool adpcm = (m_spuregs[a + 1] & 0x8000) != 0;
-		if (!phase)
-			continue;
-
-		m_spu_phase_acc[ch] += phase * SPU_FRAMES_PER_TICK;
-		while (m_spu_phase_acc[ch] >= SPU_PHASE_ONE)
-		{
-			m_spu_phase_acc[ch] -= SPU_PHASE_ONE;
-
-			// 4-bit ADPCM packs four samples per word; PCM is one.
-			if (adpcm && ++m_spu_nibble[ch] < 4)
-				continue;
-			m_spu_nibble[ch] = 0;
-			if (!spu_advance_word(ch))
-				break;
-		}
-	}
+	return m_maincpu->space(AS_PROGRAM).read_word(offset * 2);
 }
 
 uint32_t generalplus_gpl32611_soc_state::d0400_r(offs_t offset, uint32_t mem_mask)
 {
 	const uint32_t reg = offset * 4;
-	uint32_t data;
 
-	switch (reg)
+	if (reg >= 0x1800 && reg < 0x2000)
 	{
-	case 0x0e3c: data = spu_running_mask(0); break;
-	case 0x0ebc: data = spu_running_mask(16); break;
-	default:     data = m_spuregs[offset & 0x7ff]; break;
+		const uint32_t i = reg - 0x1800;
+		return m_spu->audio_phase_r(((i / 0x40) << 4) | ((i % 0x40) / 4));
 	}
-	return data;
+	if (reg >= 0x1000 && reg < 0x1800)
+	{
+		const uint32_t i = reg - 0x1000;
+		return m_spu->audio_r(((i / 0x40) << 4) | ((i % 0x40) / 4));
+	}
+	if (reg >= 0x0e00 && reg < 0x0f00)
+		return m_spu->audio_ctrl_r((reg - 0x0e00) / 4);
+
+	return 0;
 }
 
 void generalplus_gpl32611_soc_state::d0400_w(offs_t offset, uint32_t data, uint32_t mem_mask)
 {
 	const uint32_t reg = offset * 4;
-	const uint32_t old = m_spuregs[offset & 0x7ff];
-	m_spuregs[offset & 0x7ff] = data;
 
-	// A channel starts on the rising edge of its enable bit.
-	if (reg == 0x0e00 || reg == 0x0e80)
+	if (reg >= 0x1800 && reg < 0x2000)
 	{
-		const int first = (reg == 0x0e00) ? 0 : 16;
-		for (int i = 0; i < 16; i++)
-		{
-			const uint32_t bit = 1u << i;
-			if ((data & bit) && !(old & bit))
-				spu_start_channel(first + i);
-			else if (!(data & bit))
-				m_spu_playing[first + i] = false;
-		}
+		const uint32_t i = reg - 0x1800;
+		m_spu->audio_phase_w(((i / 0x40) << 4) | ((i % 0x40) / 4), data & 0xffff);
+	}
+	else if (reg >= 0x1000 && reg < 0x1800)
+	{
+		const uint32_t i = reg - 0x1000;
+		m_spu->audio_w(((i / 0x40) << 4) | ((i % 0x40) / 4), data & 0xffff);
+	}
+	else if (reg >= 0x0e00 && reg < 0x0f00)
+	{
+		m_spu->audio_ctrl_w((reg - 0x0e00) / 4, data & 0xffff);
 	}
 }
 
@@ -2259,10 +2168,6 @@ void generalplus_gpl32611_soc_state::machine_start()
 	m_c0030_timer = timer_alloc(FUNC(generalplus_gpl32611_soc_state::c0030_tick), this);
 	m_c0030_timer->adjust(attotime::from_hz(1000), 0, attotime::from_hz(1000));
 
-	// SPU channel engine: 281.25kHz frame clock, stepped 250 frames at a time
-	m_spu_timer = timer_alloc(FUNC(generalplus_gpl32611_soc_state::spu_tick), this);
-	m_spu_timer->adjust(attotime::from_hz(SPU_TICK_RATE), 0, attotime::from_hz(SPU_TICK_RATE));
-
 	// Sample clock for the c00d0000 audio DAC fifos
 	m_dac_timer = timer_alloc(FUNC(generalplus_gpl32611_soc_state::dac_tick), this);
 	m_dac_timer->adjust(attotime::from_hz(DAC_SAMPLE_RATE), 0, attotime::from_hz(DAC_SAMPLE_RATE));
@@ -2306,12 +2211,6 @@ void generalplus_gpl32611_soc_state::machine_start()
 	save_item(NAME(m_ppu_cmap));
 	save_item(NAME(m_c00c0regs));
 	save_item(NAME(m_adc_armed));
-	save_item(NAME(m_spuregs));
-	save_item(NAME(m_spu_addr));
-	save_item(NAME(m_spu_phase_acc));
-	save_item(NAME(m_spu_words));
-	save_item(NAME(m_spu_nibble));
-	save_item(NAME(m_spu_playing));
 	save_item(NAME(m_c00d0regs));
 	save_item(NAME(m_dac_fifo));
 	save_item(NAME(m_dac_fifo_head));

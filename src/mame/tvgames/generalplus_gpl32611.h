@@ -6,6 +6,7 @@
 #pragma once
 
 #include "cpu/arm7/arm7.h"
+#include "machine/spg2xx_audio.h"
 
 #include "screen.h"
 
@@ -33,7 +34,8 @@ public:
 		driver_device(mconfig, type, tag),
 		device_nvram_interface(mconfig, *this),
 		m_maincpu(*this, "maincpu"),
-		m_screen(*this, "screen")
+		m_screen(*this, "screen"),
+		m_spu(*this, "spu")
 	{ }
 
 protected:
@@ -63,6 +65,11 @@ protected:
 
 	required_device<cpu_device> m_maincpu;
 	required_device<screen_device> m_screen;
+	optional_device<spg2xx_audio_device> m_spu;
+
+	// Tone-color fetch for the SPU: the device asks by word address, which is
+	// how the wave and loop address registers hold it.
+	uint16_t spu_space_r(offs_t offset);
 
 	uint32_t screen_update(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect);
 	void screen_vblank(int state);
@@ -303,44 +310,22 @@ private:
 
 	// SPU (sound) at 0xd0400000: globals at +0x0e00 (with a +0x80 mirror for
 	// channels 16-31), 32 channel attribute sets at +0x1000 and 32 phase sets
-	// at +0x1800, both with a 0x40 stride (GPL32900A guide ch.29).
+	// at +0x1800, all on a 0x40 stride (GPL32900A guide ch.29).
 	//
-	// Only the register file is modelled: there is no channel engine yet, so
-	// channel status reports nothing running. That matches what unmapped reads
-	// used to give and is what lets the firmware get on with programming
-	// channels - claiming a channel was busy leaves it polling status forever.
+	// ANALYSIS SCAFFOLDING - NOT FOR UPSTREAM. The registers are forwarded to
+	// MAME's spg2xx_audio_device, which implements this same Sunplus/GeneralPlus
+	// sound block including ADPCM. The two are the same registers in the same
+	// order, differing only in how they are packed: spg2xx indexes 16-bit words
+	// as (channel << 4) | reg, this part gives each register a 32-bit slot, so
+	// reg N of channel C is at +0x1000 + C*0x40 + N*4. The guide's 281.25kHz
+	// frame rate is the rate that device runs its channels at, which is what
+	// makes borrowing it defensible while the hardware is being explored.
 	//
-	// What the firmware programs, for when the engine is written: wave and
-	// loop addresses are 16-bit WORD addresses (every armed channel's wave
-	// address, doubled, lands exactly 0x20 bytes into a buffer the system DMA
-	// had just filled), mode bit15 selects ADPCM and bit14 selects 16-bit tone-color, and phase 0x7482 works out
-	// to 16kHz through the guide's Phase = rate * 2^19 / 281.25kHz. Playback
-	// is streamed as A/B buffers refilled 512 bytes at a time, so the engine
-	// needs the loop-and-interrupt path rather than just end-code detection.
+	// A GPL32611 driver should not reach into another SoC family's device
+	// through an address shim, so this has to be replaced by a proper device
+	// for this part before any upstream submission.
 	uint32_t d0400_r(offs_t offset, uint32_t mem_mask);
 	void d0400_w(offs_t offset, uint32_t data, uint32_t mem_mask);
-	TIMER_CALLBACK_MEMBER(spu_tick);
-	void spu_start_channel(int ch);
-	void spu_stop_channel(int ch);
-	bool spu_advance_word(int ch);
-	uint32_t spu_running_mask(int first) const;
-	static constexpr int SPU_FRAME_RATE = 281250;                            // guide 29.11.4
-	static constexpr int SPU_TICK_RATE = 1125;                               // 250 frames per tick
-	static constexpr int SPU_FRAMES_PER_TICK = SPU_FRAME_RATE / SPU_TICK_RATE;
-	static constexpr uint32_t SPU_PHASE_ONE = 1 << 19;
-	// A channel that never meets its end code would keep the firmware waiting
-	// forever, so give up on one that has run far longer than any sample the
-	// app plays and say so, rather than hanging.
-	static constexpr uint32_t SPU_MAX_WORDS = 4 * 1024 * 1024;
-	uint32_t m_spuregs[0x800] = { };
-	uint32_t m_spu_addr[32] = { };       // in 16-bit words, as the registers hold it
-	uint32_t m_spu_phase_acc[32] = { };
-	uint32_t m_spu_words[32] = { };      // words consumed, for the runaway check
-	uint8_t m_spu_nibble[32] = { };      // 4-bit ADPCM position within the word
-	bool m_spu_playing[32] = { };
-	emu_timer *m_spu_timer = nullptr;
-	int m_spulog = 0;
-
 	// Audio DAC at 0xc00d0000: two channels 0x20 apart, each with a 16-entry
 	// sample fifo. Reversed from the firmware's init (0x2eb24 / 0x2eb84) and
 	// its fifo-refill handlers (0x2e904, 0x2e9d0):

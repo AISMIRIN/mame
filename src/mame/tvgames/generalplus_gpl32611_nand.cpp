@@ -356,6 +356,16 @@ void aiprismaho_state::aiprismaho(machine_config &config)
 	m_screen->screen_vblank().set(FUNC(aiprismaho_state::screen_vblank));
 
 	SPEAKER(config, "speaker", 2).front();
+
+	// ANALYSIS SCAFFOLDING - NOT FOR UPSTREAM. The SoC's SPU is the same
+	// Sunplus/GeneralPlus sound block this device implements, register for
+	// register (see the SPU notes in the SoC header), so borrowing it gives
+	// working ADPCM playback while the hardware is still being explored. A
+	// GPL32611 driver has to grow its own device for this before submission.
+	SPG2XX_AUDIO(config, m_spu, DERIVED_CLOCK(1, 1));
+	m_spu->space_read_callback().set(FUNC(aiprismaho_state::spu_space_r));
+	m_spu->add_route(0, "speaker", 1.0, 0);
+	m_spu->add_route(1, "speaker", 1.0, 1);
 }
 
 // aiprismaho: raw TC58NVG1S3HTA00 dump with 0x880 (2048 main + 128 spare) pages.
@@ -383,4 +393,4 @@ ROM_END
 
 
 //    year, name,        parent, compat, machine,     input,       class,            init,            company,       fullname,                                 flags
-CONS( 2024, aiprismaho,  0,      0,      aiprismaho,  aiprismaho,  aiprismaho_state, nand_init_aipri, "Takara Tomy", "Himitsu no Aipri Smartphone R (Japan)",  MACHINE_NO_SOUND | MACHINE_NOT_WORKING )
+CONS( 2024, aiprismaho,  0,      0,      aiprismaho,  aiprismaho,  aiprismaho_state, nand_init_aipri, "Takara Tomy", "Himitsu no Aipri Smartphone R (Japan)",  MACHINE_IMPERFECT_SOUND | MACHINE_NOT_WORKING )
