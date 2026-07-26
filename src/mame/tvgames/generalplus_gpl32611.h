@@ -313,7 +313,7 @@ private:
 	// What the firmware programs, for when the engine is written: wave and
 	// loop addresses are 16-bit WORD addresses (every armed channel's wave
 	// address, doubled, lands exactly 0x20 bytes into a buffer the system DMA
-	// had just filled), mode bit15 selects ADPCM, and phase 0x7482 works out
+	// had just filled), mode bit15 selects ADPCM and bit14 selects 16-bit tone-color, and phase 0x7482 works out
 	// to 16kHz through the guide's Phase = rate * 2^19 / 281.25kHz. Playback
 	// is streamed as A/B buffers refilled 512 bytes at a time, so the engine
 	// needs the loop-and-interrupt path rather than just end-code detection.
