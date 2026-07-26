@@ -212,15 +212,27 @@ private:
 	uint32_t m_c0090regs[0x40] = { };
 	int m_c0090log = 0;
 	uint8_t m_rtc_regs[32] = { };
-	// Seconds-since-midnight and day counter at power-on, seeded from the host
-	// clock in machine_start(). The day counter is the part's own 12-bit
-	// free-running day count with no defined epoch, so it is seeded with the
-	// host's day-of-year; the firmware derives its displayed date from its own
-	// stored settings rather than from this counter.
-	int64_t m_rtc_base = 0;
+	// The RTC counts in its own registers, like the part does: a 1Hz tick
+	// carries seconds into minutes, minutes into hours and hours into a 12-bit
+	// day counter, and a write simply replaces a field. Modelling it as a
+	// single seconds offset instead made writes lossy (the firmware sets
+	// seconds, minutes and hours in three separate transactions, and emulated
+	// time advances between them) and let the offset go negative, which wrapped
+	// the read path after a reset.
+	//
+	// The fields are seeded from the host clock in machine_start(). The day
+	// counter has no epoch we can anchor, so it gets the host's day-of-year
+	// purely so it advances in step with the host date; the firmware derives
+	// its displayed date from its own stored settings, not from this counter.
+	uint8_t m_rtc_sec = 0;
+	uint8_t m_rtc_min = 0;
+	uint8_t m_rtc_hour = 0;
 	uint32_t m_rtc_day = 0;
+	emu_timer *m_rtc_timer = nullptr;
+	TIMER_CALLBACK_MEMBER(rtc_tick);
 	uint32_t rtc_read_reg(uint32_t idx);
 	void rtc_write_reg(uint32_t idx, uint32_t v);
+	int m_rtclog = 0;
 
 	// System tick timer block at 0xc0040000: +0x50 = control (bit 8 enable,
 	// bit 15 software resync latch - reads back clear), +0x54 = IRQ status

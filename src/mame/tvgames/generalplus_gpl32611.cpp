@@ -639,34 +639,60 @@ void generalplus_gpl32611_soc_state::c0000_w(offs_t offset, uint32_t data, uint3
 	m_c0000regs[offset & 0x3f] = data;
 }
 
+TIMER_CALLBACK_MEMBER(generalplus_gpl32611_soc_state::rtc_tick)
+{
+	if (++m_rtc_sec < 60)
+		return;
+	m_rtc_sec = 0;
+	if (++m_rtc_min < 60)
+		return;
+	m_rtc_min = 0;
+	if (++m_rtc_hour < 24)
+		return;
+	m_rtc_hour = 0;
+	m_rtc_day = (m_rtc_day + 1) & 0xfff;
+}
+
 uint32_t generalplus_gpl32611_soc_state::rtc_read_reg(uint32_t idx)
 {
-	const uint64_t total = uint64_t(m_rtc_base + int64_t(machine().time().as_double()));
+	uint32_t data;
 	switch (idx)
 	{
-	case 0:  return total % 60;
-	case 1:  return (total / 60) % 60;
-	case 2:  return (total / 3600) % 24;
-	case 3:  return m_rtc_day & 0xff;        // 12-bit day counter, low byte
-	case 4:  return (m_rtc_day >> 8) & 0x0f; // day counter, high nibble
+	case 0:  data = m_rtc_sec; break;
+	case 1:  data = m_rtc_min; break;
+	case 2:  data = m_rtc_hour; break;
+	case 3:  data = m_rtc_day & 0xff; break;        // 12-bit day counter, low byte
+	case 4:  data = (m_rtc_day >> 8) & 0x0f; break; // day counter, high nibble
 	// Everything else reads back 0xff like a freshly powered part - the boot
 	// treats other readbacks as "RTC configured" and takes an alarm path
 	// whose behaviour is not yet understood (idx 8 in particular hangs boot).
-	default: return 0xff;
+	default: data = 0xff; break;
 	}
+	if (m_rtclog < 400)
+	{
+		logerror("RTCLOG R idx=%2u -> %3u  [%02u:%02u:%02u day=%u] (pc=%08x)\n",
+				idx, data, m_rtc_hour, m_rtc_min, m_rtc_sec, m_rtc_day, m_maincpu->pc());
+		m_rtclog++;
+	}
+	return data;
 }
 
 void generalplus_gpl32611_soc_state::rtc_write_reg(uint32_t idx, uint32_t v)
 {
-	const uint64_t total = uint64_t(m_rtc_base + int64_t(machine().time().as_double()));
 	switch (idx)
 	{
-	case 0: m_rtc_base += int64_t(v) - int64_t(total % 60); break;
-	case 1: m_rtc_base += 60 * (int64_t(v) - int64_t((total / 60) % 60)); break;
-	case 2: m_rtc_base += 3600 * (int64_t(v) - int64_t((total / 3600) % 24)); break;
-	case 3: m_rtc_day = (m_rtc_day & 0xf00) | v; break;
+	case 0: m_rtc_sec = v % 60; break;
+	case 1: m_rtc_min = v % 60; break;
+	case 2: m_rtc_hour = v % 24; break;
+	case 3: m_rtc_day = (m_rtc_day & 0xf00) | (v & 0xff); break;
 	case 4: m_rtc_day = (m_rtc_day & 0x0ff) | ((v & 0x0f) << 8); break;
 	default: m_rtc_regs[idx & 0x1f] = v; break;
+	}
+	if (m_rtclog < 400)
+	{
+		logerror("RTCLOG W idx=%2u <- %3u  [%02u:%02u:%02u day=%u] (pc=%08x)\n",
+				idx, v & 0xff, m_rtc_hour, m_rtc_min, m_rtc_sec, m_rtc_day, m_maincpu->pc());
+		m_rtclog++;
 	}
 }
 
@@ -1886,13 +1912,15 @@ void generalplus_gpl32611_soc_state::machine_start()
 	bch_init();
 
 	// Seed the RTC from the host clock, like a part that has been keeping time
-	// on its backup cell. Only the time of day is meaningful to the firmware;
-	// the 12-bit day counter has no epoch we can anchor, so it gets the host's
-	// day-of-year purely so it advances in step with the host date.
+	// on its backup cell, and run it from a 1Hz tick from there.
 	system_time systime;
 	machine().base_datetime(systime);
-	m_rtc_base = (systime.local_time.hour * 3600) + (systime.local_time.minute * 60) + systime.local_time.second;
+	m_rtc_sec = systime.local_time.second % 60;
+	m_rtc_min = systime.local_time.minute % 60;
+	m_rtc_hour = systime.local_time.hour % 24;
 	m_rtc_day = systime.local_time.day & 0xfff;
+	m_rtc_timer = timer_alloc(FUNC(generalplus_gpl32611_soc_state::rtc_tick), this);
+	m_rtc_timer->adjust(attotime::from_hz(1), 0, attotime::from_hz(1));
 
 	// 1kHz tick for the c0030000 frame-pacing timer block
 	m_c0030_timer = timer_alloc(FUNC(generalplus_gpl32611_soc_state::c0030_tick), this);
@@ -1918,7 +1946,9 @@ void generalplus_gpl32611_soc_state::machine_start()
 	save_item(NAME(m_c0000regs));
 	save_item(NAME(m_c0090regs));
 	save_item(NAME(m_rtc_regs));
-	save_item(NAME(m_rtc_base));
+	save_item(NAME(m_rtc_sec));
+	save_item(NAME(m_rtc_min));
+	save_item(NAME(m_rtc_hour));
 	save_item(NAME(m_rtc_day));
 	save_item(NAME(m_c0040regs));
 	save_item(NAME(m_c0040sts));
